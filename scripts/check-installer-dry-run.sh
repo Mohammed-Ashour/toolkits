@@ -143,7 +143,7 @@ NO_AGENT="$WORK/no-pi-agent"
 mkdir -p "$NOPI"
 for shim in "$SHIMS"/*; do case "${shim##*/}" in pi|node) ;; *) cp "$shim" "$NOPI/" ;; esac; done
 PATH="$NOPI:/usr/bin:/bin:/usr/sbin:/sbin" expect_ok "install pi without pi or node" install pi --dry-run
-expect_text "Would run: npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent@1.11.0"
+expect_text "Would run: npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent"
 expect_text "Would run: brew install node"
 PATH="$NOPI:/usr/bin:/bin:/usr/sbin:/sbin" PI_CODING_AGENT_DIR="$NO_AGENT" \
     expect_ok "install an extension without pi or its folder" install latest-model --dry-run

@@ -282,12 +282,21 @@ special_fzf_install() {
     run_cmd "$(get_homebrew_prefix)/opt/fzf/install" --all --no-bash --no-fish
 }
 
-# The pi CLI is an npm global package. Its pinned spec is the catalog source, such as
-# npm:@earendil-works/pi-coding-agent@1.11.0. npm comes with the node item. The pi used is the first on
-# PATH; when there are several, a warning names it once per run.
+# The pi CLI is an npm global package; the catalog source is its npm spec. Pi updates often, so the
+# catalog leaves it unpinned (npm:@earendil-works/pi-coding-agent): any installed version counts as set
+# up, and a missing pi gets npm's latest. A spec with a version (…/pi-coding-agent@1.2.3) pins it again.
+# npm comes with the node item. The pi used is the first on PATH; when there are several, a warning
+# names it once per run.
 
 pi_version() {
     pi --version 2>/dev/null | head -n 1
+}
+
+# pi_pin INDEX: prints the version the catalog source pins, or nothing when it is unpinned.
+pi_pin() {
+    local spec="${C_SOURCE[$1]#npm:}"
+    spec="${spec#@}"
+    if [[ "$spec" == *@* ]]; then echo "${spec##*@}"; fi
 }
 
 # pi_binaries_warning: warns when several pi commands are on PATH, naming the one ./setup checks. setup
@@ -307,15 +316,18 @@ special_pi_installed() {
     command -v pi >/dev/null 2>&1
 }
 
-# Installed, but `pi --version` is not the pinned version. An unreadable version counts as up to date.
+# Installed, but `pi --version` is not the pinned version. Unpinned, or an unreadable version: up to date.
 special_pi_outdated() {
-    local version pin="${C_SOURCE[$1]##*@}"
+    local version pin
+    pin="$(pi_pin "$1")"
+    [[ -n "$pin" ]] || return 1
     version="$(pi_version)"
     [[ -n "$version" && "$version" != "$pin" ]]
 }
 
 special_pi_install() {
-    local i=$1 package="${C_SOURCE[$1]#npm:}" pin="${C_SOURCE[$1]##*@}" version
+    local i=$1 package="${C_SOURCE[$1]#npm:}" pin version
+    pin="$(pi_pin "$i")"
     if [[ "$DRY_RUN" != true ]] && ! command -v npm >/dev/null 2>&1; then
         ui_warn "npm is missing. Install node first: ./setup install node"
         return 1
@@ -327,7 +339,7 @@ special_pi_install() {
         return 1
     fi
     version="$(pi_version)"
-    if [[ -n "$version" && "$version" != "$pin" ]]; then
+    if [[ -n "$pin" && -n "$version" && "$version" != "$pin" ]]; then
         ui_warn "pi on PATH is still $version ($(command -v pi)); npm installed $pin into $(npm prefix -g 2>/dev/null)/bin, which comes later on PATH"
         return 1
     fi

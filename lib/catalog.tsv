@@ -7,7 +7,7 @@ zsh-default-shell	core	special-function	-	-	-	Make Zsh your default login shell
 oh-my-zsh	core	special-function	-	-	-	Oh My Zsh framework in ~/.oh-my-zsh
 git	core	formula	git	git	homebrew	Git
 node	core	formula	node	node	homebrew	Node.js and npm (any node on PATH counts, such as nvm's)
-pi	core	special-function	-	npm:@earendil-works/pi-coding-agent@1.11.0	node	Pi coding agent CLI (npm global, pinned)
+pi	core	special-function	-	npm:@earendil-works/pi-coding-agent	node	Pi coding agent CLI (npm global, latest)
 powerlevel10k	core	special-function	-	configs/zsh/p10k.zsh	oh-my-zsh	Powerlevel10k theme with a minimal ~/.p10k.zsh
 lazygit	dev-tools	formula	lazygit	lazygit	homebrew	Terminal UI for Git
 fzf	dev-tools	special-function	-	-	homebrew	Fuzzy finder with its shell key bindings

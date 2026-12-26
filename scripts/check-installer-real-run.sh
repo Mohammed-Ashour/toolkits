@@ -104,7 +104,8 @@ if [[ "$1" == install && "$2" == -g ]]; then
     mkdir -p "$SHIM_STATE/npm-global/bin"
     cp "$SHIM_DIR/pi" "$SHIM_STATE/npm-global/bin/pi"
     for spec in "$@"; do last="$spec"; done
-    echo "${last##*@}" > "$SHIM_STATE/pi-version"
+    spec="${last#@}"
+    if [[ "$spec" == *@* ]]; then echo "${spec##*@}"; else echo 9.9.9; fi > "$SHIM_STATE/pi-version"
     exit 0
 fi
 [[ "$1 $2" == "prefix -g" ]] && { echo "$SHIM_STATE/npm-global"; exit 0; }
@@ -355,24 +356,26 @@ for shim in "$SHIMS"/*; do [[ "${shim##*/}" == pi ]] || /bin/cp "$shim" "$NOPI/"
 OUT="$WORK/out-pi.txt"
 PATH="$NOPI:$STATE/npm-global/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$ROOT/setup" install pi > "$OUT" 2>&1 \
     || { echo "FAIL: install pi exited non-zero" >&2; cat "$OUT" >&2; exit 1; }
-expect_log "npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent@1.11.0" "pi installs from its pinned npm spec"
+expect_log "npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent" "pi installs from npm"
+if grep -q "pi-coding-agent@" "$SHIM_LOG"; then echo "FAIL: pi is installed with a version pin" >&2; exit 1; fi
+echo "ok: pi installs npm's latest, unpinned"
 [[ -x "$STATE/npm-global/bin/pi" ]] || { echo "FAIL: pi was not installed" >&2; exit 1; }
 if grep -q "homebrew" "$OUT"; then echo "FAIL: node on PATH should not pull in Homebrew" >&2; cat "$OUT" >&2; exit 1; fi
 echo "ok: an installed node does not bring Homebrew along"
 
-# 1c2. An installed pi that is not the pinned version shows an update, and installing it updates pi.
+# 1c2. Pi is unpinned: an older or newer installed pi is set up, with no update offered.
 # Two pi commands are on PATH now (the shim and the npm global one), which gets a warning.
 echo 0.73.1 > "$STATE/pi-version"
 OUT="$WORK/out-pi-old.txt"
 PATH="$SHIMS:$STATE/npm-global/bin:/usr/bin:/bin:/usr/sbin:/sbin" "$ROOT/setup" list core > "$OUT" 2>&1 \
     || { echo "FAIL: list core exited non-zero" >&2; cat "$OUT" >&2; exit 1; }
-expect_row pi "update available" "an old pi shows an update"
+expect_row pi "✓" "any installed pi version is set up"
 expect_text "Several pi commands are on PATH. ./setup uses the first, $SHIMS/pi (0.73.1); also found: $STATE/npm-global/bin/pi" "several pi commands get a warning that names the one used"
 OUT="$WORK/out-pi-update.txt"
 PATH="$SHIMS:/usr/bin:/bin:/usr/sbin:/sbin" "$ROOT/setup" install pi > "$OUT" 2>&1 \
-    || { echo "FAIL: updating pi exited non-zero" >&2; cat "$OUT" >&2; exit 1; }
-expect_row pi "updated" "installing an old pi updates it to the pin"
-[[ "$(cat "$STATE/pi-version")" == 1.11.0 ]] || { echo "FAIL: pi was not updated to the pin" >&2; exit 1; }
+    || { echo "FAIL: install pi with pi present exited non-zero" >&2; cat "$OUT" >&2; exit 1; }
+expect_row pi "already set up" "installing pi leaves an installed one alone"
+[[ "$(cat "$STATE/pi-version")" == 0.73.1 ]] || { echo "FAIL: an installed pi was changed" >&2; exit 1; }
 
 # 1d. A missing machine item still brings its requirements: without node, pi pulls in node and Homebrew.
 # Homebrew's download fails (offline), so node and pi are skipped with that reason.
