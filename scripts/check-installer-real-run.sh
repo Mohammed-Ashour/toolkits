@@ -471,7 +471,7 @@ expect_pi_removes 0 "pi-vibe-acp stays while mistral-vibe is neither installed n
 run_setup "mistral-vibe dry run exits 0" 0 install mistral-vibe --dry-run
 expect_row pi-vibe-acp "would remove" "the dry run says it would remove pi-vibe-acp"
 expect_pi_removes 0 "the dry run removes nothing"
-VIBE_SOURCE="git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.0"
+VIBE_SOURCE="git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.1"
 if grep -Fxq "$VIBE_SOURCE" "$STATE/pi-packages"; then echo "FAIL: the dry run installed mistral-vibe" >&2; exit 1; fi
 # Installed in this run, but the removal fails: a warning, not a failed run.
 PI_REMOVE_MODE=fail run_setup "mistral-vibe with a failing pi remove exits 0" 0 install mistral-vibe
@@ -810,7 +810,7 @@ expect_no_source() {
 echo "$VIBE_KEY@v0.0.9 local.mistralvibe" >> "$STATE/roam-sources"
 run_setup "list with another ref exits 0" 0 list pi-roam-plugins
 expect_row mistral-vibe-roam "update available" "another ref is an available update"
-PI_ROAM_INSTALL_FAIL="default@v0.1.0" run_setup "a failing Roam source update exits 1" 1 update mistral-vibe-roam
+PI_ROAM_INSTALL_FAIL="default@${VIBE_SOURCE##*@}" run_setup "a failing Roam source update exits 1" 1 update mistral-vibe-roam
 expect_text "simulated install failure" "the failure shows pi-roam's output"
 expect_file "$STATE/roam-sources" "$VIBE_KEY@v0.0.9 local.mistralvibe" "a failed update puts the old ref back"
 run_setup "Roam source update exits 0" 0 update

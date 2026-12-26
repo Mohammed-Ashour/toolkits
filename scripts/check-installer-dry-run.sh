@@ -197,7 +197,7 @@ if grep -q "pi-vibe-acp" "$LAST_OUT"; then echo "FAIL: pi-vibe-acp is retired al
 echo "ok: pi-vibe-acp stays without its replacement"
 
 # The Mistral Vibe rows install from their pinned git source, and say that Roam reloads.
-VIBE_SOURCE="git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.0"
+VIBE_SOURCE="git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.1"
 VIBE_KEY="${VIBE_SOURCE%@*}"
 roam_vibe_sources() {
     printf '{"v":1,"sources":[{"source":"%s","label":"%s@%s","running":{"kind":"git","url":"https://github.com/Mohammed-Ashour/pi-mistral-vibe","ref":{"kind":"tag","name":"%s"},"commit":"0123abc"},"plugins":["local.mistralvibe"],"state":{"kind":"ready"}}]}' "$VIBE_KEY" "$VIBE_KEY" "$1" "$1"
@@ -213,7 +213,7 @@ expect_text "aborts runs in progress"
 # Status: not installed, at the pin, at another ref, and with no running Pi to ask.
 expect_ok "Roam status without the source" list pi-roam-plugins
 expect_vibe_row mistral-vibe-roam "not installed"
-FAKE_ROAM_SOURCES="$(roam_vibe_sources v0.1.0)" expect_ok "Roam status at the pin" list pi-roam-plugins
+FAKE_ROAM_SOURCES="$(roam_vibe_sources "${VIBE_SOURCE##*@}")" expect_ok "Roam status at the pin" list pi-roam-plugins
 expect_vibe_row mistral-vibe-roam "✓"
 FAKE_ROAM_SOURCES="$(roam_vibe_sources v0.0.9)" expect_ok "Roam status at another ref" list pi-roam-plugins
 expect_vibe_row mistral-vibe-roam "update available"
