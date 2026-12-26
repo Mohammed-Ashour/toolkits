@@ -1,6 +1,6 @@
 # Select evidence by behavior
 
-Suggest evidence from the actual diff. Start with existing evidence. The creator can change the selection. This is not a mandatory checklist.
+Choose evidence from the actual diff. Start with existing evidence. The creator can change the selection. These examples are not a mandatory checklist. Every description still needs a runnable behavior check or, for a small change, specific inspection steps.
 
 | Change | Useful before/after evidence | Reviewer check |
 | --- | --- | --- |
@@ -16,7 +16,7 @@ Suggest evidence from the actual diff. Start with existing evidence. The creator
 
 ## Example risk levels
 
-- **Low risk:** For a copy or link fix, describe the correction. Use an existing link or docs check if useful. Do not create a new harness.
+- **Low risk:** For a copy or link fix, name the exact file and section or link to inspect, and what the reviewer should see. State the checked revision and result, or mark the check not run. Do not create a new harness.
 - **Normal:** For a CLI change, select one fixture at the real entry point. Assert the exit status and the result the caller depends on.
 - **High risk:** For tile pruning, ask how many tiles were removed and whether any required coverage disappeared. Check the final set, not just each candidate in isolation. Use a fixture where two overlapping bridge tiles can each be removed alone, but removing both creates a gap. The check must reject the joint removal even if overlap decreases. Use the actual field or pixel coverage rule and state the tolerance when relevant.
 
@@ -56,9 +56,3 @@ BASH
 Expected: the block returns zero and prints `PASS: observed expected exit 2`. Any unexpected child status makes verification fail.
 
 A real check must also assert the relevant product behavior, such as a saved structured status or preserved partial output. Do not copy this demonstration into a PR as evidence.
-
-## Writing reference
-
-ASD-STE100 Issue 9, sections 5 and 6, specifies the procedural and descriptive sentence limits. Full conformity requires the applicable writing rules and dictionary, not sentence length alone.
-
-- https://www.asd-ste100.org/assets/files/ASD-STE100_ISSUE9.pdf

@@ -54,12 +54,13 @@ deep-module-reviewer	pi-skills	pi-skill	-	pi-skills/skills/deep-module-reviewer	
 frontend-skill	pi-skills	pi-skill	-	pi-skills/skills/frontend-skill	-	-
 grill-me	pi-skills	pi-skill	-	pi-skills/skills/grill-me	-	-
 handoff	pi-skills	pi-skill	-	pi-skills/skills/handoff	-	-
+jira-workflow	pi-skills	pi-skill	-	pi-skills/skills/jira-workflow	-	-
 presentation	pi-skills	pi-skill	-	pi-skills/skills/presentation	-	-
 plain-docs	pi-skills	pi-skill	-	pi-skills/skills/plain-docs	-	-
 ponytail	pi-skills	pi-skill	-	pi-skills/skills/ponytail	-	-
 ponytail-audit	pi-skills	pi-skill	-	pi-skills/skills/ponytail-audit	-	-
 ponytail-review	pi-skills	pi-skill	-	pi-skills/skills/ponytail-review	-	-
-pr-description	pi-skills	pi-skill	-	pi-skills/skills/pr-description	unslop	-
+pr-description	pi-skills	pi-skill	-	pi-skills/skills/pr-description	unslop jira-workflow	-
 pr-review-guide	pi-skills	pi-skill	-	pi-skills/skills/pr-review-guide	-	-
 pr-splitter	pi-skills	pi-skill	-	pi-skills/skills/pr-splitter	-	-
 review-html	pi-skills	pi-skill	-	pi-skills/skills/review-html	-	-
