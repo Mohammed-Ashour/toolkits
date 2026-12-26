@@ -74,6 +74,13 @@ After installing, run `/reload` in pi or restart it. Without `pi` on the PATH, t
 
 ### Included extensions and packages
 
+**Jira**
+- `/jira` or `Ctrl+Shift+J` opens assigned tickets, sprint tickets, search, details and recent comments
+- requires Atlassian `acli` on PATH, signed in to Jira Cloud; the installer does not install or authenticate it
+- pin a ticket or detect its key from the Git branch; status changes require confirmation and are read back
+- prepares editable, unsent prompts from ticket data; submitting them shares that data with your selected model
+- no bundled account settings, credentials or ticket cache; see [setup and controls](../pi-extensions/extensions/jira/README.md)
+
 **Permission Gate**
 - modes: `plan`, `default`, `acceptEdits`, `safeMode` (default), `bypassPermissions`
 - safe mode stays quiet for normal work and asks only for risky actions (force push, discarding uncommitted changes, deleting outside the project, publishing, destroying infrastructure)
