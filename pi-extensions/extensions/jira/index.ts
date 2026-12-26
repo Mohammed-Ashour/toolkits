@@ -57,7 +57,9 @@ export default function jira(pi: ExtensionAPI) {
   });
   pi.on('session_shutdown', () => { generation++; clearTimeout(timer); pending = undefined; });
   pi.on('agent_end', async (_,ctx) => {
-    if (host && ctx.mode === 'tui' && pin === undefined) { await detect(ctx); paint(ctx); }
+    if (!host || ctx.mode !== 'tui' || pin !== undefined) return;
+    const token = generation;
+    try { await detect(ctx); if (token === generation) paint(ctx); } catch { /* the session moved on */ }
   });
   async function run(raw: string, ctx: ExtensionContext) {
     if (ctx.mode !== 'tui') return;
@@ -91,7 +93,8 @@ export default function jira(pi: ExtensionAPI) {
         cache.set(scope,entry);
         return entry;
       },
-      async details(key: string) { await checkSite(); return view(key); },
+      // Previews are reads of a list already fetched from the checked site: no second acli call each time.
+      async details(key: string) { return view(key); },
       async thread(key: string) { await checkSite(); return comments(key); },
     };
     state.scope = arg === 'ALL' ? 'all' : arg === 'SPRINT' ? 'sprint' : 'mine';
