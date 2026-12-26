@@ -31,6 +31,7 @@ bat	cli-tools	formula	bat	bat	homebrew	cat with syntax highlighting
 eza	cli-tools	formula	eza	eza	homebrew	Modern ls replacement
 ripgrep	cli-tools	formula	rg	ripgrep	homebrew	Fast recursive search (rg)
 zellij	cli-tools	formula	zellij	zellij	homebrew	Terminal workspace and multiplexer
+jira	pi-extensions	pi-extension	-	pi-extensions/extensions/jira	pi	Jira dashboard through your signed-in Atlassian CLI
 ask-questions	pi-extensions	pi-extension	-	pi-extensions/extensions/ask-questions.ts	pi	Multi-question picker tool
 latest-model	pi-extensions	pi-extension	-	pi-extensions/extensions/latest-model	pi	Keeps your model on the newest version of its family
 context-usage	pi-extensions	pi-extension	-	pi-extensions/extensions/context-usage	pi	Context bar in the footer and a detailed /context view
