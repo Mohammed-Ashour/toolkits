@@ -16,6 +16,7 @@ The extension targets Pi's TUI on macOS; opening an issue in the browser uses ma
 - `/jira KEY-123`: issue details. `/jira pin KEY-123`: pin an open assigned issue. `/jira unpin`: hide the widget for this session. Without a pin, the widget follows a matching Git branch key.
 - `/`: filter loaded issues; `g`: search Jira by key, exact `#label` or summary word prefixes.
 - `a` / `s`: switch All Jira / Sprint; `v`: list or board; `r`: refresh; Enter: details; `c`: recent comments; Esc: back or close.
+- Wide list views show a side-by-side issue preview. Tab switches focus between the list and preview; ↑/↓ scrolls the focused preview. Narrow windows and board views keep the existing layout.
 - `o`: open in the browser. `t`: enter a destination status and confirm the change. The extension rechecks the site and issue and reads back the result. Check Jira before retrying an uncertain result.
 - `w`: prepare an editable plan, review, progress update, PR description or stand-up prompt. Nothing is sent automatically.
 
