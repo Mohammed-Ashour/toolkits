@@ -110,7 +110,7 @@ jobs:
         with:
           node-version: 22
       - name: Install pi and TypeScript
-        run: npm i -g @earendil-works/pi-coding-agent@1.7.0 typescript@7.0.2
+        run: npm i -g @earendil-works/pi-coding-agent typescript@7.0.2
       - name: Extension tests and type check
         # Tests that read the agent folder use a temporary one, never the runner's ~/.pi.
         # The runner context isn't allowed in job-level env, so set it here.
