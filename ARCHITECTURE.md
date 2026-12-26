@@ -78,12 +78,6 @@ Active agents share an above-editor progress widget. Peek uses a non-focus-takin
 
 `pi-extensions/extensions/latest-model/index.ts` is a single file with no commands, config or footer. On `session_start` (after a no-network registry refresh) and on the first idle `input` after `session_compact`, it looks for an undated model of the selected model's family on the same provider whose inputs cover the current model's. If one is newer, it switches with `pi.setModel`, restores the thinking level Pi resets on that call, and notifies. It never switches while the agent is running and never selects Sonnet 5.5. It keeps a small local copy of the version helpers and does not import mini-agents.
 
-### Jira
-
-The `jira-workflow` skill in `pi-skills/skills/jira-workflow/SKILL.md` defines ticket tracking, approval boundaries and PR references independently of the extension. The `pr-description` catalog item requires it and `unslop`, so copied PR instructions can resolve their sibling skill references.
-
-`pi-extensions/extensions/jira/index.ts` registers `/jira` and a TUI shortcut. It owns session-local assigned-ticket polling, Git branch detection and pinning. `dashboard.ts` renders the overlay and requests data through callbacks; `client.ts` invokes the signed-in Atlassian `acli` profile without storing credentials or ticket data on disk. A status change requires confirmation, a site/ticket recheck and read-back; uncertain writes are not retried. `draft.ts` prepares unsent editor text from Jira data, which reaches the selected model only if submitted. The catalog installs the extension through the existing copy family; `acli` setup remains external.
-
 ### Item kinds and families
 
 `setup` never branches on a kind. It calls `<family>_state` and `<family>_run` for the item's family (`C_FAMILY`, resolved from `lib/kinds.tsv` when the catalog loads), and plans by family: machine and package items are installed or not, copied items follow their hash state, sources are installed, missing, or at another ref, and `update` covers copied items and sources.
