@@ -33,7 +33,8 @@ The skill copies follow the same status rules as extensions (see [Picker and sta
 | `ponytail` | Force the laziest solution that actually works |
 | `ponytail-audit` | Whole-repo audit for over-engineering |
 | `ponytail-review` | Code review focused on over-engineering |
-| `pr-description` | Verification-based PR descriptions with risk-scaled evidence and GitHub-hosted visuals |
+| `jira-workflow` | Track work in Jira and link confirmed tickets to PRs, with approval before writes |
+| `pr-description` | Plain-language PR descriptions with repeatable verification, Jira preflight and GitHub-hosted visuals |
 | `pr-review-guide` | Reviewer guide for long or hard-to-review PRs |
 | `pr-splitter` | Split oversized PRs into smaller scoped PRs |
 | `review-html` | Offline HTML review with linked code, comments, diagrams, and suggested changes |

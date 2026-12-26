@@ -80,6 +80,8 @@ Active agents share an above-editor progress widget. Peek uses a non-focus-takin
 
 ### Jira
 
+The `jira-workflow` skill in `pi-skills/skills/jira-workflow/SKILL.md` defines ticket tracking, approval boundaries and PR references independently of the extension. The `pr-description` catalog item requires it and `unslop`, so copied PR instructions can resolve their sibling skill references.
+
 `pi-extensions/extensions/jira/index.ts` registers `/jira` and a TUI shortcut. It owns session-local assigned-ticket polling, Git branch detection and pinning. `dashboard.ts` renders the overlay and requests data through callbacks; `client.ts` invokes the signed-in Atlassian `acli` profile without storing credentials or ticket data on disk. A status change requires confirmation, a site/ticket recheck and read-back; uncertain writes are not retried. `draft.ts` prepares unsent editor text from Jira data, which reaches the selected model only if submitted. The catalog installs the extension through the existing copy family; `acli` setup remains external.
 
 ### Item kinds and families
