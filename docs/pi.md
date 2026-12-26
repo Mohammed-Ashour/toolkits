@@ -77,6 +77,7 @@ After installing, run `/reload` in pi or restart it. Without `pi` on the PATH, t
 
 **Jira**
 - `/jira` or `Ctrl+Shift+J` opens assigned tickets, sprint tickets, search, details and recent comments
+- wide list views show an issue preview beside the list; Tab focuses the preview for scrolling
 - requires Atlassian `acli` on PATH, signed in to Jira Cloud; the installer does not install or authenticate it
 - pin a ticket or detect its key from the Git branch; status changes require confirmation and are read back
 - prepares editable, unsent prompts from ticket data; submitting them shares that data with your selected model
