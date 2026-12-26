@@ -1,22 +1,29 @@
 import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-import { stripVTControlCharacters } from 'node:util';
+import { promisify, stripVTControlCharacters } from 'node:util';
 
 const exec = promisify(execFile);
-export const clean = (s: string) => stripVTControlCharacters(s).replace(/[\p{Cc}\u202a-\u202e\u2066-\u2069]/gu, ' ').trim();
+const BIDI = '\u200e\u200f\u061c\u202a-\u202e\u2066-\u2069';
+export const clean = (s: string) => stripVTControlCharacters(s).replace(new RegExp(`[\\p{Cc}${BIDI}]`, 'gu'), ' ').trim();
+/** Like clean, but keeps line breaks: for descriptions and comment bodies. */
+export const cleanBlock = (s: string) => stripVTControlCharacters(s)
+  .replace(new RegExp(`[^\\S\\n]*\\n[^\\S\\n]*`, 'g'), '\n')
+  .replace(new RegExp(`[^\\P{Cc}\\n]|[${BIDI}]`, 'gu'), ' ')
+  .replace(/\n{3,}/g, '\n\n').trim();
 export const keyPattern = /^[A-Z][A-Z0-9_]*-\d+$/;
 export type Ticket = { key: string; id: string; title: string; status: string; active: boolean; priority: string; assignee: string; labels: string[]; description: string };
 
 function prose(node: any): string {
   if (typeof node === 'string') return node;
-  return node?.text ?? node?.attrs?.text ?? (node?.content ?? []).map(prose).join(node?.type === 'paragraph' ? '' : ' ');
+  if (node?.type === 'hardBreak') return '\n';
+  const inline = node?.type === 'paragraph' || node?.type === 'heading';
+  return node?.text ?? node?.attrs?.text ?? (node?.content ?? []).map(prose).join(inline ? '' : '\n');
 }
 export function formatComments(page: any): string[] {
   const entries = Array.isArray(page) ? page : page?.comments;
   if (!Array.isArray(entries)) throw Error('Unexpected Jira comments response.');
   return entries.map((c: any) => {
     const name = typeof c.author === 'string' ? c.author : c.author?.displayName;
-    return clean(name || 'Unknown author') + ' · ' + clean(prose(c.body));
+    return clean(name || 'Unknown author') + ' · ' + cleanBlock(prose(c.body));
   });
 }
 export async function comments(key: string) {
@@ -26,12 +33,17 @@ export async function comments(key: string) {
 }
 function ticket(item: any): Ticket {
   if (!keyPattern.test(item.key)) throw Error('Unexpected issue key');
-  const f = item.fields;
-  return { key: item.key, id: item.id, title: clean(f.summary), status: clean(f.status.name),
+  const f = item.fields ?? {};
+  return { key: item.key, id: item.id, title: clean(f.summary ?? ''), status: clean(f.status?.name ?? '—'),
     labels: Array.isArray(f.labels) ? f.labels.map(clean).filter(Boolean) : [],
     assignee: clean(f.assignee?.displayName || 'Unassigned'),
-    active: f.status.statusCategory.key === 'indeterminate', priority: clean(f.priority?.name ?? '—'),
-    description: clean(prose(f.description)) };
+    active: f.status?.statusCategory?.key === 'indeterminate', priority: clean(f.priority?.name ?? '—'),
+    description: cleanBlock(prose(f.description)) };
+}
+/** List results: one malformed issue is skipped instead of failing the whole list. */
+function tickets(items: any): Ticket[] {
+  if (!Array.isArray(items)) throw Error('Unexpected Jira search response.');
+  return items.flatMap((item) => { try { return [ticket(item)]; } catch { return []; } });
 }
 async function cli(...args: string[]) {
   try {
@@ -61,11 +73,11 @@ export function lookupJql(query: string) {
 }
 export async function browse(query: string): Promise<Ticket[]> {
   const json = await cli('workitem','search','--jql',lookupJql(query),'--fields',fields,'--limit','100','--json');
-  return JSON.parse(json).map(ticket);
+  return tickets(JSON.parse(json));
 }
 export async function assigned(sprint = false): Promise<Ticket[]> {
   const jql = 'assignee = currentUser() AND statusCategory != Done' + (sprint ? ' AND sprint IN openSprints()' : '') + ' ORDER BY priority DESC, updated DESC';
-  return JSON.parse(await cli('workitem', 'search', '--jql', jql, '--fields', fields, '--paginate', '--json')).map(ticket);
+  return tickets(JSON.parse(await cli('workitem', 'search', '--jql', jql, '--fields', fields, '--paginate', '--json')));
 }
 export async function view(key: string) {
   if (!keyPattern.test(key)) throw Error('Invalid Jira key');
