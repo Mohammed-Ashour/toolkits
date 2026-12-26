@@ -82,6 +82,16 @@ brew_refresh_once() {
     brew update || ui_warn "brew update failed; continuing with the installed metadata"
 }
 
+# brew_tap_for SOURCE: a third-party formula or cask (owner/tap/name) needs its tap first, because
+# Homebrew no longer taps one on install. An existing tap is left alone.
+brew_tap_for() {
+    local tap
+    [[ "$1" == */*/* ]] || return 0
+    tap="${1%/*}"
+    if [[ "$DRY_RUN" != true ]] && brew tap 2>/dev/null | grep -Fqx "$tap"; then return 0; fi
+    run_cmd brew tap "$tap"
+}
+
 # formula_present COMMAND: 0 when COMMAND is on PATH outside the macOS system folders. /usr/bin/git (a
 # Command Line Tools stub that opens an install dialog) and /bin/zsh ship with macOS, so they do not
 # count as the formula being installed.
@@ -131,6 +141,7 @@ kind_formula_installed() {
 kind_formula_install() {
     ensure_brew || return 1
     brew_refresh_once
+    brew_tap_for "${C_SOURCE[$1]}" || return 1
     run_cmd brew install "${C_SOURCE[$1]}"
 }
 
@@ -138,6 +149,7 @@ kind_cask_installed() { cask_present "$1"; }
 kind_cask_install() {
     ensure_brew || return 1
     brew_refresh_once
+    brew_tap_for "${C_SOURCE[$1]}" || return 1
     run_cmd brew install --cask "${C_SOURCE[$1]}"
 }
 

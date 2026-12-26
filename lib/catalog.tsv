@@ -12,6 +12,7 @@ powerlevel10k	core	special-function	-	configs/zsh/p10k.zsh	oh-my-zsh	Powerlevel1
 lazygit	dev-tools	formula	lazygit	lazygit	homebrew	Terminal UI for Git
 fzf	dev-tools	special-function	-	-	homebrew	Fuzzy finder with its shell key bindings
 tmux	dev-tools	formula	tmux	tmux	homebrew	Terminal multiplexer
+acli	dev-tools	formula	acli	atlassian/acli/acli	homebrew	Atlassian CLI for Jira and Confluence (the jira extension uses it)
 vscode	dev-tools	cask	/Applications/Visual Studio Code.app	visual-studio-code	homebrew	Visual Studio Code
 zed	editor	cask	/Applications/Zed.app	zed	homebrew	Zed editor
 zed-settings	editor	config	~/.config/zed/settings.json	configs/zed/settings.json	-	Bundled Zed settings, copied only when none exists
@@ -31,7 +32,7 @@ bat	cli-tools	formula	bat	bat	homebrew	cat with syntax highlighting
 eza	cli-tools	formula	eza	eza	homebrew	Modern ls replacement
 ripgrep	cli-tools	formula	rg	ripgrep	homebrew	Fast recursive search (rg)
 zellij	cli-tools	formula	zellij	zellij	homebrew	Terminal workspace and multiplexer
-jira	pi-extensions	pi-extension	-	pi-extensions/extensions/jira	pi	Jira dashboard through your signed-in Atlassian CLI
+jira	pi-extensions	pi-extension	-	pi-extensions/extensions/jira	pi acli	Jira dashboard through your signed-in Atlassian CLI
 ask-questions	pi-extensions	pi-extension	-	pi-extensions/extensions/ask-questions.ts	pi	Multi-question picker tool
 latest-model	pi-extensions	pi-extension	-	pi-extensions/extensions/latest-model	pi	Keeps your model on the newest version of its family
 context-usage	pi-extensions	pi-extension	-	pi-extensions/extensions/context-usage	pi	Context bar in the footer and a detailed /context view
