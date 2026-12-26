@@ -182,6 +182,13 @@ describe("risky but legitimate actions ask", () => {
 		"kubectl delete ns prod",
 		"aws s3 rm s3://bucket --recursive",
 		"gh repo delete me/x --yes",
+		"acli jira workitem transition --key PROJ-1 --status Done --yes",
+		"acli jira workitem create --summary 'New task' --project PROJ --type Task",
+		"acli jira workitem edit --key PROJ-1 --summary x",
+		"acli jira workitem comment create --key PROJ-1 --body hi",
+		"acli jira workitem delete --key PROJ-1",
+		"acli jira workitem assign --key PROJ-1 --assignee @me",
+		"acli confluence page create --space X",
 		"docker volume prune -f",
 		"psql -c 'DROP TABLE users'",
 		"sudo lsof -i :80",
@@ -319,5 +326,29 @@ describe("sandbox", { skip: !sandboxAvailable() && "needs macOS sandbox-exec" },
 	});
 	test("quoting survives the wrapper", { skip: nested && "already inside a sandbox" }, () => {
 		assert.equal(run(`printf '%s' "it's \\"quoted\\" \\$HOME"`).stdout, `it's "quoted" $HOME`);
+	});
+});
+
+describe("acli reads run, Jira and Confluence writes ask", () => {
+	test("reads are not asked", () => {
+		const asked = [
+			"acli jira workitem view PROJ-1 --fields summary,status --json",
+			"acli jira workitem search --jql 'assignee = currentUser()' --json",
+			"acli jira workitem comment list --key PROJ-1 --json",
+			"acli jira auth status",
+			"acli auth status",
+			"acli jira workitem create --generate-json",
+			"acli jira workitem transition --help",
+			"acli jira project list",
+		].filter((command) => classifyCommand(policy, command, project).level !== "allow");
+		assert.deepEqual(asked, []);
+	});
+	test("a flag value that looks like a read verb does not hide a write", () => {
+		assert.equal(classifyCommand(policy, "acli jira workitem transition --key PROJ-1 --status view", project).level, "ask");
+	});
+	test("the finding names the write", () => {
+		const verdict = classifyCommand(policy, "acli jira workitem comment create --key PROJ-1 --body hi", project);
+		assert.equal(verdict.findings[0].rule, "remote-write");
+		assert.match(verdict.findings[0].reason, /acli jira workitem comment create changes Jira/);
 	});
 });

@@ -28,7 +28,7 @@ Checks every `bash`, `write`, `edit`, `read`, `grep`, `find`, and `ls` call befo
 - recursive deletes outside the project or temp folders, deleting the project root or `.git`, deletes whose target depends on variables
 - running a downloaded script (`curl … | sh`, `bash <(curl …)`)
 - writes to shell startup files, `~/.gitconfig`, LaunchAgents, `~/.pi/agent` config, this gate itself, or `<project>/.pi`
-- publishing (`npm publish`, `cargo publish`, …), `terraform destroy`/`apply -auto-approve`, `kubectl delete`, cloud `delete` commands, destructive SQL, Docker volume removal, `sudo`
+- publishing (`npm publish`, `cargo publish`, …), `terraform destroy`/`apply -auto-approve`, `kubectl delete`, cloud `delete` commands, Jira and Confluence writes through `acli` (create, edit, transition, assign, comment, delete; reads such as `view`, `search` and `list` run), destructive SQL, Docker volume removal, `sudo`
 
 **Never asks in safe mode:** builds, tests, installs, edits, `rm -rf node_modules dist`, `find . -delete`, plain `git push`, commits with `$(...)` or backticks in the message, `docker exec`, `source .venv/bin/activate`, `curl … | jq`.
 

@@ -33,7 +33,7 @@ Selecting an item also selects what it needs: `mini-agents` brings `pi-web-acces
 | Category | Includes |
 |----------|----------|
 | `core` | Homebrew, Zsh, Oh My Zsh, Powerlevel10k, Git, Node.js, pi |
-| `dev-tools` | VS Code, lazygit, fzf, tmux |
+| `dev-tools` | VS Code, lazygit, fzf, tmux, acli (Atlassian CLI) |
 | `editor` | Zed editor, bundled settings |
 | `productivity` | Ghostty, Ghostty keybindings, Rectangle, Obsidian, Zen Browser, Bitwarden |
 | `kubernetes` | Docker Desktop, lazydocker, kubectl, Helm, Minikube, K9s |

@@ -4,8 +4,8 @@ Browse Jira Cloud issues in Pi using your signed-in Atlassian CLI (`acli`).
 
 ## Setup
 
-1. Install Atlassian `acli`, sign in to Jira Cloud, and verify `acli jira auth status`. The repository installer does not install or authenticate `acli`.
-2. From the repository root, run `./setup install jira`.
+1. From the repository root, run `./setup install jira`. It installs Atlassian `acli` through Homebrew first (`./setup install acli` on its own also works).
+2. Sign in with `acli jira auth login` and check `acli jira auth status`. The installer never signs in for you.
 3. Run `/reload` in Pi, then `/jira` or `Ctrl+Shift+J`.
 
 The extension targets Pi's TUI on macOS; opening an issue in the browser uses macOS `open`.

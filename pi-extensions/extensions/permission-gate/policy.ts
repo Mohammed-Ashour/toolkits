@@ -868,6 +868,15 @@ function flagSet(args: Word[]): Set<string> {
 	return flags;
 }
 
+const ACLI_READS = new Set(["view", "search", "list", "get", "status", "show"]);
+/** acli groups whose action is the next word (`workitem comment create`). */
+const ACLI_NESTED = new Set(["comment", "link", "attachment", "watcher", "worklog", "property"]);
+const ACLI_VALUE_FLAGS = new Set([
+	"--key", "-k", "--jql", "--fields", "-f", "--limit", "-l", "--status", "-s", "--summary", "--body", "-b",
+	"--project", "-p", "--type", "-t", "--assignee", "-a", "--label", "--parent", "--from-json", "--from-file",
+	"--order", "--filter", "--site", "--email", "--token", "--description", "-d", "--json-file",
+]);
+
 /** Positional arguments, skipping options (and their values for `withValue`). */
 function positionals(args: Word[], withValue: Set<string> = new Set()): Word[] {
 	const result: Word[] = [];
@@ -1445,6 +1454,19 @@ const RULES: Record<string, Rule> = {
 		if (action === "delete" || (area === "api" && /^delete$/i.test(ctx.args[method + 1]?.text ?? ""))) {
 			ctx.out.ask("remote-delete", `gh ${area} delete`);
 		}
+	},
+	// Atlassian CLI: reads (view, search, list, auth status, help) run; anything that changes Jira or
+	// Confluence asks. Unknown verbs ask too, so a new acli write is never silently allowed.
+	acli: (ctx) => {
+		const pos = positionals(ctx.args, ACLI_VALUE_FLAGS).map((p) => p.text);
+		const flags = flagSet(ctx.args);
+		if (flags.has("--help") || flags.has("-h") || flags.has("--generate-json") || flags.has("--version")) return;
+		const [product, area, action] = pos;
+		if (!product || !area || product === "auth" || area === "auth") return;
+		const nested = ACLI_NESTED.has(action ?? "");
+		const verb = nested ? pos[3] : action;
+		if (!verb || ACLI_READS.has(verb)) return;
+		ctx.out.ask("remote-write", `acli ${pos.slice(0, nested ? 4 : 3).join(" ")} changes ${product === "confluence" ? "Confluence" : "Jira"}`);
 	},
 	docker: (ctx) => containerRule(ctx),
 	podman: (ctx) => containerRule(ctx),
