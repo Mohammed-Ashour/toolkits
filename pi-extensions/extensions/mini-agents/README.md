@@ -77,7 +77,7 @@ Options:
 - `--write` adds the parent's callable tools through its live permission checks. Manual starts ask for confirmation.
 - `--web` loads installed `pi-web-access` tools.
 - `--pr` saves and verifies a committed PR snapshot, then adds pinned head/base file reads. Include a PR URL, PR number, or "current PR" in the purpose. Without this option, no automatic PR snapshot is fetched.
-- `--context` includes the latest 60k characters of readable parent conversation, excluding tool output. Otherwise agents start with a fresh conversation. Children see the enabled skills and discover AGENTS.md normally. Writable children also inherit the parent's effective instructions and settings.
+- `--context` includes the latest 60k characters of readable parent conversation, excluding tool output. Otherwise agents start with a fresh conversation. Children see the enabled skills and discover AGENTS.md normally. A child that reads the same file range again while the file is unchanged gets a one-line pointer to its earlier result instead of a second copy (a cut-off read's pointer names the offset to continue from), so long reviews don't refill their context with files they already have. Writable children also inherit the parent's effective instructions and settings.
 
 ## UI and controls
 
@@ -99,7 +99,7 @@ The glyph shows state: a spinner while running, `✓` done, `✗` failed, `■` 
 - `/mini-agents help` shows syntax. Subcommands and flags autocomplete.
 - `/mini-agents config` opens the settings panel: model, routing, budget, free models, thinking per tier, blocked models, limits and presets. Every change is saved at once. See Settings below.
 
-The widget and dashboard never take keyboard input unless the dashboard or a panel is open. They update about once a second while agents run. Outside the terminal UI (print or RPC mode) they are not shown.
+The widget and dashboard never take keyboard input unless the dashboard or a panel is open. They update about once a second while agents run. Agents starting, finishing or asking redraw at once; activity, token and cost changes redraw at most four times a second, and only when the line would change. Outside the terminal UI (print or RPC mode) they are not shown.
 
 Results and questions appear in the parent chat without triggering a model turn. Each result leads with a one-line header, such as `✓ #2 review · 1m40s · ↓52K · $0.31 · gpt-6.2-sol · confidence high`, and `✗` for failures. Under it comes the child's answer, trimmed to about 1,500 characters at a paragraph or line break; when trimmed it ends with `…full report: <path>`. The full report stays in `results.md`. Chat notices enter the model's context, so when a pending `wait` is already returning the result or question, the chat shows only the header and report path, and the question notice only points to the wait result. The main model can call `wait` or `status`. Completed agents retain their conversation until stopped, the parent closes, or 50 newer agents finish. Failed or stopped agents cannot resume; start another one. Agents dropped this way are reported as unknown IDs by `status`; their report files remain on disk.
 
@@ -112,6 +112,8 @@ One model-only tool, `mini_agents`, supports:
 {"action":"start","name":"audit","purpose":"Review the parser changes","preset":"review","limits":{"maxCost":0.5,"maxMinutes":10}}
 {"action":"start","agents":[{"name":"docs","purpose":"Check README claims"},{"name":"tests","purpose":"List test gaps"}]}
 {"action":"wait","ids":[1,2],"timeoutSeconds":300}
+{"action":"wait","ids":[1,2],"until":"any"}
+{"action":"start","name":"lookup","purpose":"Find where retries are configured","model":"openai-codex/gpt-6-luna","thinking":"low"}
 {"action":"start","name":"builder","purpose":"Add parser tests","readOnly":false,"tools":["read","edit","write","bash"]}
 {"action":"list"}
 {"action":"status","id":1}
@@ -119,9 +121,9 @@ One model-only tool, `mini_agents`, supports:
 {"action":"stop","id":1}
 ```
 
-Start returns IDs immediately. `agents` starts up to six at once; every entry is validated before any starts, and at most one may be writable. Optional `model` is a `provider/model-id`, and without it the model is chosen as described in Model selection; `web` and `pr` correspond to command flags. `tools` limits parent-proxied tools and requires `readOnly: false`. `preset` and `limits` work on each entry too; explicit fields win over the preset. Fixed read-only helpers, web tools when requested, and `ask_user` remain available. Start, list and status include the model, `tier` (when routed), `thinking`, purpose, state, `tokens` (cumulative output tokens, not input or cache), `cost`, `confidence`, `escalatedFrom` when retried, a bounded `summary` (status), recent log lines and report path.
+Start returns IDs immediately. `agents` starts up to six at once; every entry is validated before any starts, and at most one may be writable. Optional `model` is a `provider/model-id`, and without it the model is chosen as described in Model selection; optional `thinking` (`off` to `max`) sets the agent's thinking level; `web` and `pr` correspond to command flags. `tools` limits parent-proxied tools and requires `readOnly: false`. `preset` and `limits` work on each entry too; explicit fields win over the preset. Fixed read-only helpers, web tools when requested, and `ask_user` remain available. Start, list and status include the model, `tier` (when routed), `thinking`, purpose, state, `tokens` (cumulative output tokens, not input or cache), `cost`, `confidence`, `escalatedFrom` when retried, a bounded `summary` (status), recent log lines and report path.
 
-`wait` takes `ids` (default: running agents this model started) and `timeoutSeconds` (default 300, max 1800). It returns when every listed agent has finished (done, failed or cancelled), when one asks a question the wait has not returned before, or at the timeout, and gives each agent's compact result: `id`, `name`, `state`, `model`, `tier`, `tokens`, `cost`, `confidence`, `summary`, `question` when asked, `note` when a retry failed, and `reportPath`. An unknown or pruned ID returns `{id, state: "unknown"}` for that agent and does not fail the call. A bare `wait` with no running agents of this model returns `outcome: "none"` at once. Each question is returned once: a later `wait` on the same question blocks until a reply, completion or timeout. While waiting, the tool streams a one-line progress update when an agent changes state. Use `wait` rather than polling `status`. Esc aborts the parent turn, which cancels the wait; the agents keep running. Side research, reviews and broad searches are good candidates for agents, since the parent only reads their short results.
+`wait` takes `ids` (default: running agents this model started), `timeoutSeconds` (default 300, max 1800) and `until` (`all`, the default, or `any`). It returns when every listed agent has finished (done, failed or cancelled; with `until: "any"`, when the first listed one has, so the parent can act on early results and wait again for the rest), when one asks a question the wait has not returned before, or at the timeout, and gives each agent's compact result: `id`, `name`, `state`, `model`, `tier`, `tokens`, `cost`, `confidence`, `summary`, `question` when asked, `note` when a retry failed, and `reportPath`. An unknown or pruned ID returns `{id, state: "unknown"}` for that agent and does not fail the call. A bare `wait` with no running agents of this model returns `outcome: "none"` at once. Each question is returned once: a later `wait` on the same question blocks until a reply, completion or timeout. While waiting, the tool streams a one-line progress update when an agent changes state. Use `wait` rather than polling `status`. Esc aborts the parent turn, which cancels the wait; the agents keep running. Side research, reviews and broad searches are good candidates for agents, since the parent only reads their short results.
 
 Model-created writable agents use the tool call's checked parent executor directly. Manual writable startup queues a main-session call to the same tool with a stored, one-use token. Enable `mini_agents` in the parent tool configuration. Queued startup is visible and cancellable, and expires after one minute. Children cannot call this model-only management tool or recursively delegate through the nested executor.
 
@@ -133,6 +135,8 @@ Each agent's model comes from the first of these that applies:
 2. the saved model from `/mini-agents config model`
 3. purpose routing, when `routing` is on
 4. the parent session's model
+
+The thinking level is `thinking` from the start call when given; otherwise the routed tier's level. A model chosen by `model` or the saved default takes the parent's level, capped while routing is on at the level its purpose's tier would get: under a `high` parent a lookup gets `low` and a review stays `high`, and a lower parent level is never raised. With routing off, agents use the parent's level.
 
 Routing picks a model and thinking level from the purpose text. Lookups and listings get a cheap, low-thinking model. Reviews, debugging and refactors get a strong, high-thinking one. It only uses the newest version of each model family, and it stays on the parent's provider when that provider has a fitting model. Routing never fails a start: any error or no pick uses the parent model. A settings file that can't be read is ignored with a warning. A model needs room for the conversation plus a quarter of its window (at least 16K) for what the child adds. Start results and `status` include `model`, `tier` and `thinking`.
 
@@ -205,3 +209,7 @@ node --test pi-extensions/extensions/mini-agents/tests/*.test.mjs
 ```
 
 Tests use Pi's installed SDK, local fake model servers and mocked GitHub reads. They find the npm installation through `pi` on PATH, or an explicit `PI_BIN`. For standalone Pi installations, install the matching `@earendil-works/pi-coding-agent` npm version into a temporary directory and set `PI_PACKAGE_DIR` to that package directory. Nested and hoisted npm dependencies are supported. Terminal rendering still needs an interactive check.
+
+## Benchmarks
+
+`bench/bench.mjs` measures the in-process cost of a batch of agents against a local scripted model, so it needs no credentials and changes nothing under `~/.pi`: wall time, startup to the first model request, request sizes, widget updates, main-thread CPU and event-loop lag. `TUI=1` drives Pi's real terminal renderer over a fake terminal and counts the frames drawn. `MODEL=provider/id REPO=<path>` runs a real model instead, which uses that provider's quota. `bench/startup.mjs` times the pieces of one child start. Both print JSON; see the comments at the top of each file for the settings.
