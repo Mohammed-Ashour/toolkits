@@ -5,7 +5,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext, ExtensionToolContext, Skill } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import type { ChildResources, RunStats, SharedContext } from "./child.ts";
+import type { ChildResources, RunStats } from "./child.ts";
 import type { ContextLevel } from "./context.ts";
 import type { Tier } from "./models.ts";
 import { progressText, type AgentOptions, type AgentView, type Job, type ThinkingLevel } from "./text.ts";
@@ -92,8 +92,6 @@ export interface Prepared {
   name: string; purpose: string; cwd: string; model: Model<Api>; tier?: Tier; thinking: ThinkingLevel; pinnedThinking?: ThinkingLevel;
   options: AgentOptions; context: ContextLevel; conversation?: string; skills: Skill[];
   parent?: ExtensionToolContext; manual: boolean; ctx: ExtensionContext;
-  /** The start call's shared context, the same object for every agent of the call. */
-  shared?: SharedContext;
 }
 
 /** What the tool and the commands need from the extension's run state. */

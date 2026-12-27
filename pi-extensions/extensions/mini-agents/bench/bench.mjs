@@ -9,11 +9,10 @@
  *   node bench/bench.mjs                       # 3 agents, defaults
  *   AGENTS=6 TURNS=20 DELTAS=800 node bench/bench.mjs
  *   SKILLS=real node bench/bench.mjs           # list the user's installed skills in each child prompt (read-only)
- *   SHARED=1 node bench/bench.mjs              # pass the fixture files as shared context; agents still read them
  *
  * Prints one JSON object: wall time, per-agent startup (launch to first model request) and total
  * time, model requests and their sizes, widget updates and renders, and main-thread event-loop lag.
- * sharedPrefixChars is how many leading characters of the first request (system prompt, then the first
+ * identicalPrefixChars is how many leading characters of the first request (system prompt, then the first
  * user message) the first two agents have in common: what a provider's prompt cache could reuse.
  * uncachedRequestBytes estimates what a prefix cache could not serve: each agent's growth over its
  * previous request, and its first request less what an earlier agent already sent.
@@ -231,7 +230,7 @@ const LIVE_PURPOSES = [
 const purpose = (i) => LIVE ? LIVE_PURPOSES[i % LIVE_PURPOSES.length] : `Review module${i % 4}.ts for defects`;
 const launched = await call({ action: "start", agents: Array.from({ length: AGENTS }, (_, i) => ({ name: `bench-${i + 1}`, purpose: purpose(i), readOnly: true, ...(LIVE ? { model: LIVE } : {}),
   ...(process.env.AGENT_THINKING ? { thinking: process.env.AGENT_THINKING } : {}) })),
-  ...(process.env.SHARED ? { shared: { files: Array.from({ length: 4 }, (_, file) => `module${file}.ts`) } } : {}) });
+});
 const ids = launched.map((run) => run.id);
 const result = await call({ action: "wait", ids, timeoutSeconds: 1800 });
 const wall = performance.now() - started;
@@ -253,13 +252,13 @@ const logStats = existsSync(runsDir) ? readdirSync(runsDir).map((dir) => {
 const byAgent = Object.groupBy(requests, (r) => r.agent);
 const firstBytes = requests.filter((r) => r.turn === 0);
 const [one, two] = Object.values(byAgent).map((list) => list.find((r) => r.turn === 0)?.first ?? "");
-let sharedPrefix = 0;
-while (two && sharedPrefix < one.length && one[sharedPrefix] === two[sharedPrefix]) sharedPrefix++;
+let identicalPrefix = 0;
+while (two && identicalPrefix < one.length && one[identicalPrefix] === two[identicalPrefix]) identicalPrefix++;
 const uncached = Object.values(byAgent).reduce((sum, list, agent) => sum + list.reduce((own, r, i) =>
-  own + (i ? r.bytes - list[i - 1].bytes : agent ? r.bytes - sharedPrefix : r.bytes), 0), 0);
+  own + (i ? r.bytes - list[i - 1].bytes : agent ? r.bytes - identicalPrefix : r.bytes), 0), 0);
 const out = {
   config: LIVE ? { model: LIVE, AGENTS, thinking: process.env.AGENT_THINKING || process.env.THINKING || "off", skills: skills.length }
-    : { AGENTS, TURNS, DELTAS, DELTA_MS, LATENCY_MS, skills: skills.length, shared: !!process.env.SHARED },
+    : { AGENTS, TURNS, DELTAS, DELTA_MS, LATENCY_MS, skills: skills.length },
   outcome: result.outcome, states: result.agents.map((a) => a.state),
   wallMs: Math.round(wall),
   startupMs: [...firstRequest.values()].map((t) => Math.round(t - started)),
@@ -268,7 +267,7 @@ const out = {
   requests: requests.length, requestsPerAgent: Object.values(byAgent).map((list) => list.length),
   firstRequestBytes: Math.round(firstBytes.reduce((s, r) => s + r.bytes, 0) / Math.max(1, firstBytes.length)),
   systemPromptChars: firstBytes[0]?.system, toolsOffered: firstBytes[0]?.tools,
-  firstPromptChars: one?.length, sharedPrefixChars: sharedPrefix,
+  firstPromptChars: one?.length, identicalPrefixChars: identicalPrefix,
   totalRequestBytes: requests.reduce((s, r) => s + r.bytes, 0), uncachedRequestBytes: uncached,
   widgetSets, widgetRenders, widgetRenderMs: Math.round(renderMs),
   ...(process.env.TUI ? { frames, framesPerSecond: +(frames / (wall / 1000)).toFixed(1), frameMs: Math.round(frameMs), terminalKB: Math.round(terminalBytes / 1024), fullRedraws: tui.fullRedraws } : {}),

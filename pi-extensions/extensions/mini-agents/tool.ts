@@ -2,7 +2,7 @@
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { readShared, START_TOOL } from "./child.ts";
+import { START_TOOL } from "./child.ts";
 import { MAX_BATCH, WAIT_DEFAULT_SECONDS, WAIT_MAX_SECONDS, type Manager } from "./run.ts";
 import { jobLog, progressText } from "./text.ts";
 
@@ -14,7 +14,7 @@ export function registerAgentTool(pi: ExtensionAPI, m: Manager): void {
   };
   pi.registerTool({
     name: START_TOOL, label: "Mini-agents", exposure: "model-only",
-    description: `Background mini-agents for side research, reviews and broad searches, which keeps your own context small. With context none an agent starts with nothing from this session, for an independent view. To run several at once, start them in one call with agents:[{name,purpose}, ...] (max 6), then call wait with their ids instead of polling status. wait returns each agent's state, confidence and a short answer once all are finished (with until:"any", as soon as one is, so you can act on early results and wait again for the rest), one asks a question (once per question), or timeoutSeconds (default 300, max 1800) passes; the full reports are in the paths it returns. An unknown ID is reported as state unknown. A wait with no running agents of yours returns outcome none. When several agents need the same material, such as the diff, a spec or key files, pass shared:{text?, files?} with start: the files are read once, relative to the launch directory, and every agent's first message begins with the same block, so they don't re-read them and providers with prompt caching reuse it. Don't use shared for one agent or for material only some agents need; name that in their purposes instead. start also accepts a single name and purpose, with optional readOnly (default true), web, pr, tools, model, thinking, context and skills. A failed model is retried once on another provider when the error says the model or provider cannot serve it. list, status, message and stop manage agents; runs are saved, so after a restart list shows them and a message resumes an interrupted one. A pending question needs a message reply with its agent ID. At most one writable agent runs at a time. Only use token when supplied by /mini-agents for manual startup.`,
+    description: `Background mini-agents for side research, reviews and broad searches, which keeps your own context small. With context none an agent starts with nothing from this session, for an independent view. To run several at once, start them in one call with agents:[{name,purpose}, ...] (max 6), then call wait with their ids instead of polling status. wait returns each agent's state, confidence and a short answer once all are finished (with until:"any", as soon as one is, so you can act on early results and wait again for the rest), one asks a question (once per question), or timeoutSeconds (default 300, max 1800) passes; the full reports are in the paths it returns. An unknown ID is reported as state unknown. A wait with no running agents of yours returns outcome none. start also accepts a single name and purpose, with optional readOnly (default true), web, pr, tools, model, thinking, context and skills. A failed model is retried once on another provider when the error says the model or provider cannot serve it. list, status, message and stop manage agents; runs are saved, so after a restart list shows them and a message resumes an interrupted one. A pending question needs a message reply with its agent ID. At most one writable agent runs at a time. Only use token when supplied by /mini-agents for manual startup.`,
     parameters: Type.Object({
       action: StringEnum(["start", "wait", "list", "status", "message", "stop"] as const),
       id: Type.Optional(Type.Integer({ minimum: 1 })),
@@ -33,10 +33,6 @@ export function registerAgentTool(pi: ExtensionAPI, m: Manager): void {
       readOnly: Type.Optional(Type.Boolean()), web: Type.Optional(Type.Boolean()), pr: Type.Optional(Type.Boolean()),
       tools: Type.Optional(Type.Array(Type.String())), model: Type.Optional(Type.String()), thinking: thinkingSchema,
       ...contextFields,
-      shared: Type.Optional(Type.Object({
-        text: Type.Optional(Type.String({ description: "Notes every agent needs, such as a spec" })),
-        files: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "Files inside the launch directory, in order; at most 64 KB each and 200 KB in all, the rest cut" })),
-      }, { description: "start: context sent identically to every agent of this call" })),
       token: Type.Optional(Type.String()),
     }),
     async execute(_id, params, signal, onUpdate, ctx) {
@@ -54,16 +50,14 @@ export function registerAgentTool(pi: ExtensionAPI, m: Manager): void {
           if (params.name || params.purpose) throw new Error("Use name and purpose for one agent, or agents for several, not both.");
           if (params.agents.length > MAX_BATCH) throw new Error(`Start at most ${MAX_BATCH} agents per call.`);
           // Validate every entry before launching any, so one bad entry starts nothing.
-          const shared = params.shared && readShared(ctx.cwd, params.shared);
-          const plans = params.agents.map((agent) => ({ ...m.prepare(agent, ctx, ctx), shared }));
+          const plans = params.agents.map((agent) => m.prepare(agent, ctx, ctx));
           if (plans.filter((plan) => plan.options.readOnly === false).length > 1) throw new Error("Only one writable agent can start per call.");
           // Every directory exists before the first launch, so a failure here starts nothing.
           const directories = plans.map(() => m.makeRunDirectory());
           result = plans.map((plan, index) => m.summary(m.launchRun(plan, true, directories[index])));
         } else {
           if (!params.name || !params.purpose) throw new Error("start requires name and purpose, or agents.");
-          const shared = params.shared && readShared(ctx.cwd, params.shared);
-          result = m.summary(m.launchRun({ ...m.prepare({ ...params, name: params.name, purpose: params.purpose }, ctx, ctx), shared }, true));
+          result = m.summary(m.launchRun(m.prepare({ ...params, name: params.name, purpose: params.purpose }, ctx, ctx), true));
         }
       } else if (params.action === "wait") {
         const ids = params.ids?.length ? [...new Set(params.ids)]

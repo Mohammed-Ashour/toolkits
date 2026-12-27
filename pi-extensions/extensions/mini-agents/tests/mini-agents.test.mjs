@@ -1190,12 +1190,11 @@ const textOf = (message) => typeof message.content === "string" ? message.conten
 /** The first request a named agent sent. */
 const firstOf = (service, name) => service.requests.find((request) => JSON.stringify(request).includes(`named ${name}.`));
 
-test("agents of one batch send byte-identical system prompts and a shared first-message prefix up to their own task", async () => {
+test("agents of one batch send byte-identical system prompts and the same first-message prefix up to their own task", async () => {
   const service = await modelServer();
   const h = commandHarness(service);
   try {
-    writeFileSync(join(h.context.cwd, "spec.md"), "SPEC-MARKER: retries back off\n");
-    await manage(h, { action: "start", shared: { text: "NOTE-MARKER review only", files: ["spec.md"] }, agents: [
+    await manage(h, { action: "start", agents: [
       { name: "alpha", purpose: "Check retries" }, { name: "beta", purpose: "Check timeouts" },
     ] });
     await waitFor(() => h.reports.length === 2);
@@ -1207,84 +1206,15 @@ test("agents of one batch send byte-identical system prompts and a shared first-
     const own = a.indexOf("You are a background mini-agent named alpha.");
     assert.ok(own > 0);
     assert.equal(a.slice(0, own), b.slice(0, own));
-    assert.ok(a.slice(0, own).indexOf("<shared_context>") < a.indexOf("<launch_workspace>"), "shared context comes first");
+    assert.ok(a.indexOf("<launch_workspace>") < own, "the launch workspace comes before the agent's own part");
     assert.match(a.slice(own), /Purpose: Check retries$/);
-    for (const text of [a, b]) {
-      assert.equal(text.split("<shared_context>").length, 2, "one shared block per child");
-      assert.equal(text.split("SPEC-MARKER").length, 2);
-      assert.match(text, /NOTE-MARKER review only/);
-      assert.match(text, /already loaded: do not read them again/);
-    }
-    // A follow-up continues the conversation and does not send the shared block again.
+    // A follow-up continues the conversation and does not repeat the agent's name.
     await manage(h, { action: "message", id: 1, message: "Now FOLLOWUP-MARKER the sad paths" });
     await waitFor(() => h.reports.length === 3);
     const followUp = service.requests.at(-1);
     assert.match(JSON.stringify(followUp), /FOLLOWUP-MARKER/);
-    assert.equal(JSON.stringify(followUp).split("<shared_context>").length, 2, "the shared block stays once, in the first message");
+    assert.equal(JSON.stringify(followUp).split("You are a background mini-agent named alpha.").length, 2, "the name stays once, in the first message");
     assert.equal((await manage(h, { action: "status", id: 1 })).state, "done");
-  } finally { await h.close(); }
-});
-
-test("a child's read of a shared file sends a pointer to the shared copy", async () => {
-  const service = await modelServer("reread");
-  const h = commandHarness(service);
-  try {
-    writeFileSync(join(h.context.cwd, "notes.txt"), "UNIQUE-NOTES-CONTENT\n".repeat(50));
-    await manage(h, { action: "start", name: "reader", purpose: "Read the notes", shared: { files: ["notes.txt"] } });
-    await waitFor(() => h.reports.length === 1);
-    const results = service.requests.at(-1).messages.filter((message) => message.role === "tool").map(textOf);
-    assert.equal(results.length, 2);
-    for (const result of results) assert.match(result, /notes\.txt is already in your shared context above/);
-    assert.equal(JSON.stringify(service.requests.at(-1)).split("UNIQUE-NOTES-CONTENT").length, 51, "only the shared copy");
-  } finally { await h.close(); }
-});
-
-test("the read memo counts shared lines as read, and reads changed or unshared lines in full", () => {
-  const cwd = fixture();
-  const memo = extension.createReadMemo(cwd, [{ path: "a.ts", text: "one\ntwo\nthree" }]);
-  const text = (value) => [{ type: "text", text: value }];
-  assert.match(memo({ path: "a.ts" }, text("one\ntwo\nthree"), false), /shared context/);
-  assert.match(memo({ path: join(cwd, "a.ts"), offset: 2, limit: 1 }, text("two\n\n[1 more lines in file. Use offset=3 to continue.]"), false), /shared context/);
-  assert.equal(memo({ path: "a.ts" }, text("one\nTWO\nthree"), false), undefined, "changed lines read in full");
-  assert.equal(memo({ path: "a.ts" }, text("one\ntwo\nthree\nfour"), false), undefined, "lines past the shared copy read in full");
-  assert.equal(memo({ path: "b.ts" }, text("one"), false), undefined);
-});
-
-test("shared files are bounded per file and in total, and the cut is named", () => {
-  const cwd = fixture();
-  const line = `${"x".repeat(99)}\n`;
-  writeFileSync(join(cwd, "big.txt"), line.repeat(700));
-  for (const name of ["a", "b", "c", "d"]) writeFileSync(join(cwd, `${name}.txt`), line.repeat(600));
-  const one = extension.readShared(cwd, { files: ["big.txt"] });
-  assert.equal(one.files[0].text.length, 655 * 100 - 1);
-  assert.deepEqual(one.files[0].cut, { bytes: 70_000, nextLine: 656 });
-  assert.match(extension.sharedBlock(one), /\[Cut: big\.txt has 70000 bytes; only lines 1-655 are shown\. Read the rest with offset=656\.\]/);
-  const all = extension.readShared(cwd, { files: ["a.txt", "./b.txt", "c.txt", "d.txt"] });
-  assert.deepEqual(all.files.map((file) => file.path), ["a.txt", "b.txt", "c.txt", "d.txt"]);
-  assert.deepEqual(all.files.map((file) => !!file.cut), [false, false, false, true]);
-  assert.ok(all.files.reduce((sum, file) => sum + file.text.length, 0) <= extension.SHARED_TOTAL_BYTES);
-  assert.equal(all.files[3].cut.nextLine, Math.floor((extension.SHARED_TOTAL_BYTES - 3 * 60_000 + 1) / 100) + 1);
-  assert.equal(extension.readShared(cwd, { text: "  " }), undefined);
-  assert.deepEqual(extension.readShared(cwd, { text: "spec" }), { text: "spec", files: [] });
-});
-
-test("shared files must be existing files inside the launch directory", async () => {
-  const outside = fixture();
-  writeFileSync(join(outside, "secret.txt"), "SECRET\n");
-  const service = await modelServer();
-  const h = commandHarness(service);
-  try {
-    const cwd = h.context.cwd;
-    mkdirSync(join(cwd, "dir"));
-    symlinkSync(join(outside, "secret.txt"), join(cwd, "link.txt"));
-    assert.throws(() => extension.readShared(cwd, { files: [join(outside, "secret.txt")] }), /outside the launch directory/);
-    assert.throws(() => extension.readShared(cwd, { files: [`../${outside.split("/").at(-1)}/secret.txt`] }), /outside the launch directory/);
-    assert.throws(() => extension.readShared(cwd, { files: ["link.txt"] }), /outside the launch directory/);
-    assert.throws(() => extension.readShared(cwd, { files: ["dir"] }), /is a directory/);
-    assert.throws(() => extension.readShared(cwd, { files: ["missing.txt"] }), /not found: missing\.txt/);
-    await assert.rejects(manage(h, { action: "start", shared: { files: [join(outside, "secret.txt")] },
-      agents: [{ name: "a", purpose: "x" }, { name: "b", purpose: "y" }] }), /outside the launch directory/);
-    assert.equal((await manage(h, { action: "list" })).length, 0, "no agent was started");
   } finally { await h.close(); }
 });
 
@@ -1479,31 +1409,6 @@ test("runs survive a reload: finished results stay readable and an interrupted r
     assert.ok(h.notifications.some((item) => /1 mini-agent was interrupted by the restart \(#2\)/.test(item.message)));
     const fresh = await second.call({ action: "start", name: "next", purpose: "Inspect tokens" });
     assert.equal(fresh.id, 3, "IDs continue after restored runs");
-  } finally { await second?.close(); await h.close(); }
-});
-
-test("a run with shared context resumes after a reload without saving or re-sending the shared block", async () => {
-  const service = await modelServer();
-  const h = commandHarness(service);
-  let second;
-  try {
-    h.context.sessionManager = core.SessionManager.create(h.context.cwd, fixture());
-    h.events.get("session_start")({ type: "session_start", reason: "startup" }, h.context);
-    writeFileSync(join(h.context.cwd, "spec.md"), "SPEC-MARKER\n");
-    await manage(h, { action: "start", name: "slow", purpose: "GATE-slow inspect lexer", shared: { text: "NOTE-MARKER", files: ["spec.md"] } });
-    await waitFor(() => service.requests.length === 1);
-    await h.events.get("session_shutdown")();
-    const folder = readdirSync(join(h.agentDir, "mini-agents-runs")).find((name) => name.startsWith("agent-"));
-    assert.doesNotMatch(readFileSync(join(h.agentDir, "mini-agents-runs", folder, "run.json"), "utf8"), /SPEC-MARKER|NOTE-MARKER/, "run.json keeps no shared content");
-    second = reloadExtension(h);
-    service.open("slow");
-    await second.call({ action: "message", id: 1, message: "Carry on RESUME-MARKER" });
-    await waitFor(() => second.reports.length === 1);
-    assert.equal((await second.call({ action: "status", id: 1 })).state, "done");
-    const history = JSON.stringify(service.requests.at(-1).messages);
-    assert.match(history, /RESUME-MARKER/);
-    assert.equal(history.split("<shared_context>").length, 2, "the saved conversation holds the shared block once");
-    assert.equal(history.split("SPEC-MARKER").length, 2);
   } finally { await second?.close(); await h.close(); }
 });
 
