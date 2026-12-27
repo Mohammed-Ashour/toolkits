@@ -94,6 +94,11 @@ async function modelServer(mode = "success", { extraModel = false, ladder = fals
       response.write(chunk({ role: "assistant", tool_calls: [{ index: 0, id: "ask-user", type: "function",
         function: { name: "ask_user", arguments: JSON.stringify({ question: "Which file should I change?" }) } }] }));
       response.write(chunk({}, "tool_calls"));
+    } else if (mode === "reread" && requests.length <= 2) {
+      // The same read twice, then the default answer.
+      response.write(chunk({ role: "assistant", tool_calls: [{ index: 0, id: `read-${requests.length}`, type: "function",
+        function: { name: "read", arguments: JSON.stringify({ path: "notes.txt" }) } }] }));
+      response.write(chunk({}, "tool_calls"));
     } else if (mode === "web" && requests.length === 1 && requests[0].tools.some((tool) => tool.function.name === "web_enable")) {
       response.write(chunk({ role: "assistant", tool_calls: [{ index: 0, id: "enable-web", type: "function",
         function: { name: "web_enable", arguments: "{}" } }] }));
@@ -829,6 +834,26 @@ test("wait resolves only when every listed agent has finished, whichever finishe
   } finally { await h.close(); }
 });
 
+test("wait with until any returns once one listed agent finishes, and a later wait covers the rest", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  try {
+    await manage(h, { action: "start", agents: [
+      { name: "alpha", purpose: "GATE-alpha inspect parser" }, { name: "beta", purpose: "GATE-beta inspect lexer" },
+    ] });
+    await waitFor(() => service.requests.length === 2);
+    const waiting = manage(h, { action: "wait", ids: [1, 2], until: "any" });
+    service.open("beta");
+    const early = await waiting;
+    assert.equal(early.outcome, "done");
+    assert.deepEqual(early.agents.map((agent) => [agent.id, agent.state]), [[1, "running"], [2, "done"]]);
+    assert.match(early.agents[1].summary, /No actionable findings/);
+    const rest = manage(h, { action: "wait", ids: [1] });
+    service.open("alpha");
+    assert.equal((await rest).agents[0].state, "done");
+  } finally { await h.close(); }
+});
+
 test("wait defaults to model-started running agents, and reports unknown IDs per agent", async () => {
   {
   const service = await modelServer();
@@ -1385,4 +1410,88 @@ test("maxMinutes never raises the run limit: the 30-minute cap still stops the r
     if (previous === undefined) delete process.env.MINI_AGENTS_RUN_LIMIT_MS;
     else process.env.MINI_AGENTS_RUN_LIMIT_MS = previous;
   }
+});
+
+test("a repeated identical read returns a short pointer; a changed file, another range or an error reads in full", () => {
+  const cwd = fixture();
+  const memo = extension.createReadMemo(cwd);
+  const text = (value) => [{ type: "text", text: value }];
+  assert.equal(memo({ path: "a.ts" }, text("one"), false), undefined);
+  const pointer = memo({ path: join(cwd, "a.ts") }, text("one"), false);
+  assert.match(pointer, /already read this exact range of .*a\.ts/);
+  assert.doesNotMatch(pointer, /offset=/);
+  assert.equal(memo({ path: "a.ts" }, text("two"), false), undefined, "changed content reads in full");
+  assert.match(memo({ path: "a.ts" }, text("two"), false), /Unchanged/);
+  assert.equal(memo({ path: "a.ts", offset: 40 }, text("two"), false), undefined, "another range reads in full");
+  assert.equal(memo({ path: "b.ts" }, text("x"), true), undefined);
+  assert.equal(memo({ path: "b.ts" }, text("x"), true), undefined, "errors never become pointers");
+  const image = [{ type: "image", data: "", mimeType: "image/png" }];
+  assert.equal(memo({ path: "c.png" }, image, false), undefined);
+  assert.equal(memo({ path: "c.png" }, image, false), undefined, "images never become pointers");
+  const cut = "line\n\n[Showing lines 1-1122 of 1357 (50KB limit). Use offset=1123 to continue.]";
+  memo({ path: "big.ts" }, text(cut), false);
+  assert.match(memo({ path: "big.ts" }, text(cut), false), /read with offset=1123/);
+});
+
+test("a child's second identical read sends the model a pointer, not a second copy", async () => {
+  const service = await modelServer("reread");
+  const h = commandHarness(service);
+  try {
+    writeFileSync(join(h.context.cwd, "notes.txt"), "UNIQUE-NOTES-CONTENT\n".repeat(50));
+    await manage(h, { action: "start", name: "reader", purpose: "Read the notes" });
+    await waitFor(() => h.reports.length === 1);
+    const results = service.requests.at(-1).messages.filter((message) => message.role === "tool").map((message) => JSON.stringify(message.content));
+    assert.equal(results.length, 2);
+    assert.match(results[0], /UNIQUE-NOTES-CONTENT/);
+    assert.doesNotMatch(results[1], /UNIQUE-NOTES-CONTENT/);
+    assert.match(results[1], /Unchanged: you already read this exact range of notes\.txt/);
+    assert.match(JSON.stringify(service.requests[0]), /read each file once/);
+  } finally { await h.close(); }
+});
+
+test("thinking: an explicit level holds, a chosen model takes the parent's level capped at the purpose's tier with routing on, and the parent's without it", async () => {
+  const service = await modelServer("success", { extraModel: true });
+  const h = commandHarness(service);
+  const settingsPath = join(h.agentDir, "mini-agents-models.json");
+  try {
+    h.context.thinkingLevel = "xhigh";
+    const pinned = await manage(h, { action: "start", name: "pinned", purpose: "debug the crash", thinking: "minimal" });
+    assert.equal(pinned.thinking, "minimal");
+    await waitFor(() => h.reports.length === 1);
+    const lookup = await manage(h, { action: "start", name: "lookup", purpose: "list the files in src", model: "mini-fixture/fixture" });
+    assert.deepEqual([lookup.model, lookup.tier, lookup.thinking], ["mini-fixture/fixture", undefined, "low"]);
+    await waitFor(() => h.reports.length === 2);
+    const review = await manage(h, { action: "start", name: "review", purpose: "debug the crash", model: "mini-fixture/fixture" });
+    assert.equal(review.thinking, "high");
+    await waitFor(() => h.reports.length === 3);
+    // The cap never raises a lower parent level.
+    h.context.thinkingLevel = "minimal";
+    const low = await manage(h, { action: "start", name: "low", purpose: "debug the crash", model: "mini-fixture/fixture" });
+    assert.equal(low.thinking, "minimal");
+    await waitFor(() => h.reports.length === 4);
+    h.context.thinkingLevel = "xhigh";
+    writeFileSync(settingsPath, JSON.stringify({ routing: false }));
+    const parent = await manage(h, { action: "start", name: "parent", purpose: "list the files in src", model: "mini-fixture/fixture" });
+    assert.equal(parent.thinking, "xhigh");
+    await waitFor(() => h.reports.length === 5);
+    await assert.rejects(manage(h, { action: "start", name: "bad", purpose: "x", thinking: "turbo" }), /thinking must be one of/);
+  } finally { await h.close(); }
+});
+
+test("progress redraws only when the widget would change, and activity updates are spaced out", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  try {
+    await manage(h, { action: "start", name: "slow", purpose: "GATE-slow inspect parser" });
+    await waitFor(() => service.requests.length === 1);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    const before = h.widgets.length;
+    for (let i = 0; i < 20; i++) await manage(h, { action: "list" });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // Twenty refreshes that change nothing redraw at most once, for the elapsed second ticking over.
+    assert.ok(h.widgets.length - before <= 1, `${h.widgets.length - before} redraws`);
+    service.open("slow");
+    await waitFor(() => h.reports.length === 1);
+    assert.equal(h.widgets.at(-1), undefined, "a finished agent clears the widget at once");
+  } finally { await h.close(); }
 });
