@@ -34,8 +34,10 @@ export interface ChildResources extends AgentOptions {
   parent?: ExtensionToolContext;
   settings?: Settings;
   workspace?: string;
-  /** Folder that keeps the child's conversation and trace, so a run can be resumed after a restart. */
+  /** Folder that keeps the child's trace and, with `saveConversation`, its conversation. */
   directory?: string;
+  /** Keep the child's conversation on disk so the run can resume after a restart. Off for an unsaved main session. */
+  saveConversation?: boolean;
   /** A saved child conversation to continue instead of starting a new one. */
   sessionFile?: string;
   /** Called once the child's conversation file is known. */
@@ -186,7 +188,9 @@ export async function runJob(
         skillsOverride: () => ({ skills, diagnostics: [] }),
         additionalExtensionPaths: options.web ? [webPath] : [],
         extensionFactories: [(child) => {
-          const repeated = createReadMemo(cwd);
+          let repeated = createReadMemo(cwd);
+          // Compaction drops earlier tool results, so a pointer to one would point at nothing.
+          child.on("session_compact", () => { repeated = createReadMemo(cwd); });
           child.on("tool_result", (event) => {
             if (event.toolName !== "read") return undefined;
             const pointer = repeated(event.input, event.content, event.isError);
@@ -253,9 +257,9 @@ export async function runJob(
       const parentTools = writable ? createParentTools(resources.parent!, signal, options.tools)
         .filter((tool) => !helpers.some((helper) => helper.name === tool.name)
           && !(options.web && WEB_TOOLS.includes(tool.name))) : [];
-      // A saved conversation resumes; otherwise a run with a folder keeps its conversation there.
+      // A saved conversation resumes; otherwise a saved run keeps its conversation in its folder.
       const sessionManager = resources.sessionFile && existsSync(resources.sessionFile) ? SessionManager.open(resources.sessionFile)
-        : resources.directory ? SessionManager.create(cwd, resources.directory) : SessionManager.inMemory(cwd);
+        : resources.directory && resources.saveConversation ? SessionManager.create(cwd, resources.directory) : SessionManager.inMemory(cwd);
       ({ session } = await createAgentSession({
         cwd, model, modelRuntime: runtime, resourceLoader: loader, settingsManager: settings,
         sessionManager, thinkingLevel: resources.thinkingLevel || "medium",
@@ -309,8 +313,6 @@ export async function runJob(
           const usage = event.message.usage;
           const input = (usage?.input ?? 0) + (usage?.cacheRead ?? 0) + (usage?.cacheWrite ?? 0);
           const ms = Date.now() - responseStarted;
-          job.turns++;
-          job.inputTokens += input;
           stats.turns++;
           stats.modelMs += ms;
           stats.inputTokens += input;

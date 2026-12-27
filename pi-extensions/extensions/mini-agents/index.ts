@@ -22,7 +22,7 @@ import { alwaysDenied, classify, keyOf, nextTier, pickModel, THINKING_LEVELS, ty
 import { parseContext, selectSkills, type ContextLevel } from "./context.ts";
 import { configOptions } from "./routing.ts";
 import { readDefaults, readSettings } from "./settings.ts";
-import { loadRecords, saveRecord } from "./store.ts";
+import { claimRuns, loadRecords, releaseRuns, saveRecord } from "./store.ts";
 import {
   addLog, boundedSummary, completionLine, contentText, conversationText, formatReport, ICON, isLive, jobLog, makeJob, NO_OUTPUT,
   parseConfidence, progressText, pruneRuns, widgetCap, widgetLines,
@@ -62,6 +62,10 @@ interface Run {
   deadline?: number;
   /** Set when a retry failed and the first answer was kept. */
   retryFailure?: string;
+  /** True once the run used its one retry (fallback or escalation), whether or not it succeeded. */
+  retried?: boolean;
+  /** Skill names the caller chose. A restored run resolves them against the session's skills when resumed. */
+  skillNames: string[];
   task: string;
   cwd: string;
   job: Job;
@@ -96,7 +100,7 @@ function agentView(run: Run, now: number): AgentView {
     id: run.id, name: truncateToWidth(progressText(run.job.name), 80), state: run.job.state,
     activity: progressText(run.job.activity), question: run.job.question ? progressText(run.job.question.text) : undefined,
     model: run.model.id, tier: run.tier, thinking: run.thinking,
-    elapsedMs: (run.ended ?? now) - run.started, tokens: run.job.tokens, cost: run.job.cost, turns: run.stats.turns,
+    elapsedMs: (run.ended ?? now) - run.started, tokens: run.job.tokens, cost: run.job.cost,
     confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom,
   };
 }
@@ -143,8 +147,12 @@ export default function miniAgents(pi: ExtensionAPI): void {
   const runsRoot = join(getAgentDir(), "mini-agents-runs");
   let nextId = 1;
   let shuttingDown = false;
-  /** The main session's ID. Runs are saved under it and come back when it is reloaded or resumed. */
+  /**
+   * The main session's ID, set only when this instance may save its runs: the session is saved to disk and
+   * no other live instance owns its runs. Runs are saved under it and come back when it is reloaded or resumed.
+   */
   let parentSession: string | undefined;
+  const ownerToken = randomUUID();
   let skills: Skill[] = [];
   let uiContext: ExtensionContext | undefined;
   let clock: ReturnType<typeof setInterval> | undefined;
@@ -167,7 +175,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
       saveRecord(run.directory, {
         id: run.id, parentSession, name: run.job.name, purpose: run.task, cwd: run.cwd, model: run.modelId, tier: run.tier,
         thinking: run.thinking, pinnedThinking: run.pinnedThinking, context: run.contextLevel,
-        skills: (run.resources.skills ?? []).map((skill) => skill.name), options: run.options, state: run.job.state,
+        skills: run.skillNames, options: run.options, prSnapshot: run.resources.prSnapshot, state: run.job.state,
         activity: run.job.activity, output: run.job.output, started: run.started, ended: run.ended, tokens: run.job.tokens,
         cost: run.job.cost, confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom,
         reportPath: run.reportPath, sessionFile: run.resources.sessionFile, stats: run.stats,
@@ -299,7 +307,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const recent = active(run) ? jobLog(run.job).slice(-6).map(progressText)
       : run.job.state === "done" ? boundedSummary(run.job.output, run.reportPath, 600).split("\n").filter((line) => line.trim())
       : [run.job.activity];
-    return { purpose: run.task, context: run.contextLevel, skills: (run.resources.skills ?? []).map((skill) => skill.name), stats: statsLine(run.stats), recent };
+    return { purpose: run.task, context: run.contextLevel, skills: run.skillNames, stats: statsLine(run.stats), recent };
   }
   function ensureWriterAvailable(except?: Run): void {
     if ([...runs.values()].some((run) => run !== except && run.options.readOnly === false && active(run))) {
@@ -354,7 +362,8 @@ export default function miniAgents(pi: ExtensionAPI): void {
    * if it has not run a tool yet, so no edit is repeated. Works the same for every provider.
    */
   function fallbackRoute(run: Run, toolsBefore: number): Route | undefined {
-    if (!canRetry(run) || run.fallbackFrom || run.job.state !== "failed" || !isProviderFailure(run.job.activity)) return undefined;
+    // A follow-up continues a conversation another model can't see, so only a run's first execution falls back.
+    if (!canRetry(run) || run.retried || run.messages || run.job.state !== "failed" || !isProviderFailure(run.job.activity)) return undefined;
     if (run.options.readOnly === false && run.stats.tools > toolsBefore) return undefined;
     const settings = { ...readSettings(configPath), routing: true };
     const failed = run.model;
@@ -376,7 +385,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
    * confidence. Never from strong, after a fallback, or with under five minutes of its time left.
    */
   function escalationRoute(run: Run): Route | undefined {
-    if (!canRetry(run) || !run.tier || run.options.readOnly === false || run.escalatedFrom || run.fallbackFrom || run.messages) return undefined;
+    if (!canRetry(run) || !run.tier || run.options.readOnly === false || run.retried || run.messages) return undefined;
     const unsure = run.job.state === "done" && run.job.confidence === "low" && run.tier === "fast";
     if (run.job.state !== "failed" && !unsure) return undefined;
     const tier = nextTier(run.tier);
@@ -404,7 +413,9 @@ export default function miniAgents(pi: ExtensionAPI): void {
    * failure is recorded in the log and report.
    */
   async function retry(run: Run, route: Route, prompt: string, kind: "escalation" | "fallback"): Promise<void> {
-    const first = { model: run.model, modelId: run.modelId, tier: run.tier, thinking: run.thinking, state: run.job.state, output: run.job.output, activity: run.job.activity };
+    const first = { model: run.model, modelId: run.modelId, tier: run.tier, thinking: run.thinking, state: run.job.state, output: run.job.output,
+      activity: run.job.activity, sessionFile: run.resources.sessionFile };
+    run.retried = true;
     if (kind === "escalation") run.escalatedFrom = run.modelId; else run.fallbackFrom = run.modelId;
     run.model = route.model;
     run.modelId = keyOf(route.model);
@@ -427,6 +438,8 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const failedOn = run.modelId;
     run.model = first.model; run.modelId = first.modelId; run.tier = first.tier; run.thinking = first.thinking;
     run.resources.thinkingLevel = first.thinking; run.escalatedFrom = undefined; run.fallbackFrom = undefined;
+    // The kept answer's conversation is the one a follow-up continues.
+    run.resources.sessionFile = first.sessionFile;
     run.job.output = first.output || run.job.output;
     run.retryFailure = `retry on ${failedOn} failed: ${run.job.activity}`;
     addLog(run.job, run.retryFailure);
@@ -618,7 +631,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
   /** Child resources shared by new and restored runs. */
   function resourcesFor(run: Run, base: ChildResources): ChildResources {
     return {
-      ...base, settings: pi.getSettings(), directory: run.directory,
+      ...base, settings: pi.getSettings(), directory: run.directory, saveConversation: !!parentSession,
       onSessionFile: (path) => { run.resources.sessionFile = path; persist(run); },
       onQuestion: (question) => {
         if (shuttingDown) return;
@@ -637,7 +650,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const run: Run = {
       id: nextId++, task: purpose, cwd, job: makeJob(name, purpose), model: plan.model, modelId: keyOf(plan.model),
       tier: plan.tier, thinking: plan.thinking, pinnedThinking: plan.pinnedThinking, fromModel, settled: false, awaiters: 0, messages: 0,
-      contextLevel: plan.context, options: plan.options, resources: {},
+      contextLevel: plan.context, options: plan.options, resources: {}, skillNames: plan.skills.map((skill) => skill.name),
       context: ctx, directory, stats: emptyStats(), started: Date.now(), controller: new AbortController(),
     };
     run.resources = resourcesFor(run, { parent, skills: plan.skills, context: plan.context, conversation: plan.conversation,
@@ -672,29 +685,42 @@ export default function miniAgents(pi: ExtensionAPI): void {
    * runs show their results; an interrupted one resumes its saved conversation on the next message.
    */
   function restore(ctx: ExtensionContext): void {
-    parentSession = ctx.sessionManager.getSessionId();
-    for (const { directory, record } of loadRecords(runsRoot, parentSession)) {
+    // An unsaved main session (`--no-session`) leaves nothing behind: no records and no child conversations.
+    if (!ctx.sessionManager.getSessionFile()) return;
+    const session = ctx.sessionManager.getSessionId();
+    const claim = claimRuns(runsRoot, session, ownerToken);
+    if (!claim.owned) {
+      ctx.ui.notify(`mini-agents: another Pi process (PID ${claim.pid}) owns this session's agents, so they are not restored here and new ones are not saved.`, "warning");
+      return;
+    }
+    parentSession = session;
+    const { records, maxId } = loadRecords(runsRoot, session);
+    // Malformed records still reserve their IDs.
+    nextId = Math.max(nextId, maxId + 1);
+    for (const { directory, record } of records) {
       if (runs.has(record.id)) continue;
-      const model = ctx.modelRegistry.getAvailable().find((candidate) => keyOf(candidate) === record.model)
-        // A model no longer available still names the run; resuming it fails with a clear error.
-        ?? ({ provider: record.model.split("/")[0], id: record.model.split("/").slice(1).join("/") } as Model<Api>);
-      const job: Job = { ...makeJob(record.name, record.purpose), state: record.state, activity: record.activity, output: record.output,
-        tokens: record.tokens, cost: record.cost, confidence: record.confidence, inputTokens: record.stats.inputTokens, turns: record.stats.turns };
-      const run: Run = {
-        id: record.id, task: record.purpose, cwd: record.cwd, job, model, modelId: record.model, tier: record.tier, thinking: record.thinking,
-        pinnedThinking: record.pinnedThinking, fromModel: false, settled: true, awaiters: 0, messages: 0,
-        contextLevel: record.context, options: record.options, resources: {}, directory, reportPath: record.reportPath,
-        started: record.started, ended: record.ended ?? record.started, stats: record.stats, controller: new AbortController(),
-        escalatedFrom: record.escalatedFrom, fallbackFrom: record.fallbackFrom,
-      };
-      const missingSkills = record.skills.filter((name) => !skills.some((skill) => skill.name === name));
-      run.resources = resourcesFor(run, { skills: skills.filter((skill) => record.skills.includes(skill.name)), context: record.context,
-        thinkingLevel: record.thinking, sessionFile: record.sessionFile });
-      if (missingSkills.length) addLog(job, `skills no longer available: ${missingSkills.join(", ")}`);
-      runs.set(run.id, run);
-      nextId = Math.max(nextId, run.id + 1);
-      // A run that was live when the session closed is saved as interrupted from now on.
-      if (record.state === "interrupted") persist(run);
+      try {
+        const model = ctx.modelRegistry.getAvailable().find((candidate) => keyOf(candidate) === record.model)
+          // A model no longer available still names the run; resuming it fails with a clear error.
+          ?? ({ provider: record.model.split("/")[0], id: record.model.split("/").slice(1).join("/") } as Model<Api>);
+        const job: Job = { ...makeJob(record.name, record.purpose), state: record.state, activity: record.activity, output: record.output,
+          tokens: record.tokens, cost: record.cost, confidence: record.confidence };
+        const run: Run = {
+          id: record.id, task: record.purpose, cwd: record.cwd, job, model, modelId: record.model, tier: record.tier, thinking: record.thinking,
+          pinnedThinking: record.pinnedThinking, fromModel: false, settled: true, awaiters: 0, messages: 0,
+          contextLevel: record.context, options: record.options, resources: {}, skillNames: record.skills, directory, reportPath: record.reportPath,
+          started: record.started, ended: record.ended ?? record.started, stats: record.stats, controller: new AbortController(),
+          escalatedFrom: record.escalatedFrom, fallbackFrom: record.fallbackFrom,
+        };
+        // Skills are resolved when the run resumes, once the session's skills are known.
+        run.resources = resourcesFor(run, { context: record.context, thinkingLevel: record.thinking, sessionFile: record.sessionFile,
+          prSnapshot: record.prSnapshot && existsSync(record.prSnapshot.diffPath) ? record.prSnapshot : undefined });
+        runs.set(run.id, run);
+        // A run that was live when the session closed is saved as interrupted from now on.
+        if (record.state === "interrupted") persist(run);
+      } catch (error) {
+        ctx.ui.notify(`mini-agents: could not restore #${record.id}: ${progressText(String(error))}`, "warning");
+      }
     }
     pruneRuns(runs);
     const interrupted = [...runs.values()].filter((run) => run.job.state === "interrupted");
@@ -735,7 +761,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
   /** Throws when the agent cannot take a message. Runs before any input prompt opens. */
   function ensureMessageable(run: Run): void {
     if (run.job.state === "interrupted") {
-      if (!run.resources.sessionFile || !existsSync(run.resources.sessionFile)) throw new Error("This agent's saved conversation is gone. Start a new agent.");
+      if (run.options.pr && !run.resources.prSnapshot) throw new Error("This agent's saved PR snapshot is gone, so it can't resume on the same revision. Start a fresh review.");
     } else if (run.controller.signal.aborted || ["failed", "cancelled"].includes(run.job.state)) throw new Error("This agent is closed. Start a new agent.");
     if (!active(run) && run.options.readOnly === false) ensureWriterAvailable(run);
   }
@@ -750,8 +776,20 @@ export default function miniAgents(pi: ExtensionAPI): void {
         if (!parent) throw new Error("Resume a writable agent with the mini_agents message action.");
         run.resources.parent = parent;
       }
+      const found = skills.filter((skill) => run.skillNames.includes(skill.name));
+      const missing = run.skillNames.filter((name) => !found.some((skill) => skill.name === name));
+      if (missing.length) addLog(run.job, `skills no longer available: ${missing.join(", ")}`);
+      run.resources.skills = found;
       run.controller = new AbortController();
       run.job.state = "done";
+      // Closed before its first model request: nothing to resume, so it starts over from its purpose.
+      if (!run.resources.sessionFile || !existsSync(run.resources.sessionFile)) {
+        run.resources.sessionFile = undefined;
+        addLog(run.job, `← ${progressText(text)}`);
+        launch(run, `${run.task}\n\nAdded when resuming: ${text}`);
+        refresh();
+        return;
+      }
     }
     run.messages++;
     addLog(run.job, `← ${progressText(text)}`);
@@ -791,6 +829,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
       run.job.activity = "Interrupted when the session closed · send a message to resume";
       persist(run);
     }
+    if (parentSession) releaseRuns(runsRoot, parentSession, ownerToken);
     pendingStarts.clear();
     runs.clear();
     checkWaiters();

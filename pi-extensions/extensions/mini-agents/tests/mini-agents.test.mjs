@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { getEventListeners } from "node:events";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -1355,6 +1355,7 @@ test("runs survive a reload: finished results stay readable and an interrupted r
   const h = commandHarness(service);
   let second;
   try {
+    h.context.sessionManager = core.SessionManager.create(h.context.cwd, fixture());
     h.events.get("session_start")({ type: "session_start", reason: "startup" }, h.context);
     await manage(h, { action: "start", name: "finished", purpose: "Inspect parser" });
     await waitFor(() => h.reports.length === 1);
@@ -1383,13 +1384,13 @@ const paintPlain = (_color, text) => text;
 const view = (overrides = {}) => ({ id: 4, name: "auth-review", state: "running", activity: "reading session.ts", model: "gpt-6.2-sol",
   thinking: "high", elapsedMs: 72_000, tokens: 38_000, cost: 0.21, turns: 7, ...overrides });
 
-test("a widget row shows turns, time, tokens and activity, and the model only after a retry moved the run", () => {
+test("a widget row shows time, tokens and activity, and the model only after a retry moved the run", () => {
   const line = extension.agentLine(view(), 120, paintPlain);
-  assert.match(line, /#4 auth-review · t7 · 1m12s · ↓38K · reading session\.ts$/);
+  assert.match(line, /#4 auth-review · 1m12s · ↓38K · reading session\.ts$/);
   assert.doesNotMatch(line, /gpt-6\.2-sol|high|\$0\.21/);
   assert.match(extension.agentLine(view({ fallbackFrom: "a/b" }), 120, paintPlain), /· ↻ gpt-6\.2-sol ·/);
   const done = extension.agentLine(view({ state: "done", confidence: "high" }), 120, paintPlain);
-  assert.match(done, /✓ #4 auth-review · t7 · 1m12s · ↓38K · high$/);
+  assert.match(done, /✓ #4 auth-review · 1m12s · ↓38K · high$/);
   assert.match(extension.agentLine(view({ question: "Which file?" }), 120, paintPlain), /^\? #4 .* asks: Which file\?$/);
   assert.ok(extension.agentLine(view(), 30, paintPlain).replace(/\x1b\[[0-9;]*m/g, "").length <= 30);
 });
@@ -1444,5 +1445,150 @@ test("result and question cards collapse long answers and keep the text the mode
     assert.ok(card.some((line) => /No actionable findings/.test(line)));
     assert.ok(h.renderers.has("mini-agents-question"));
     assert.ok(!h.notifications.some((item) => /Results are in the conversation|card: done/.test(item.message)), "a finished run gets no duplicate toast");
+  } finally { await h.close(); }
+});
+
+/** A saved session for the harness, so runs are persisted and restored as in a normal Pi session. */
+function savedSession(h) {
+  h.context.sessionManager = core.SessionManager.create(h.context.cwd, fixture());
+  h.events.get("session_start")({ type: "session_start", reason: "startup" }, h.context);
+}
+/** Writes a run record into the harness's runs folder, as a previous session would have. */
+function writeRecord(h, id, overrides = {}) {
+  const directory = join(h.agentDir, "mini-agents-runs", `agent-saved-${id}`);
+  mkdirSync(directory, { recursive: true });
+  extension.saveRecord(directory, { id, parentSession: h.context.sessionManager.getSessionId(), name: `saved-${id}`, purpose: `Saved purpose ${id}`,
+    cwd: h.context.cwd, model: "mini-fixture/fixture", thinking: "medium", context: "project", skills: [], options: { readOnly: true },
+    state: "done", activity: "Finished", output: "Old answer", started: 1, ended: 2, tokens: 0, cost: 0,
+    stats: { turns: 1, modelMs: 1, toolMs: 0, tools: 0, inputTokens: 1, outputTokens: 1 }, ...overrides });
+  return directory;
+}
+
+test("an unsaved main session leaves no run records or child conversations on disk", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  try {
+    h.events.get("session_start")({ type: "session_start", reason: "startup" }, h.context);
+    await manage(h, { action: "start", name: "quiet", purpose: "Inspect parser", context: "conversation" });
+    await waitFor(() => h.reports.length === 1);
+    const folder = dirname((await manage(h, { action: "status", id: 1 })).reportPath);
+    const files = readdirSync(folder);
+    assert.ok(!files.includes("run.json"), files.join(", "));
+    assert.ok(!files.some((file) => file.endsWith(".jsonl") && file !== "trace.jsonl"), files.join(", "));
+  } finally { await h.close(); }
+});
+
+test("a second live instance on the same session neither restores nor saves its runs", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  let second;
+  try {
+    savedSession(h);
+    await manage(h, { action: "start", name: "owned", purpose: "GATE-own inspect parser" });
+    await waitFor(() => service.requests.length === 1);
+    second = reloadExtension(h);
+    assert.deepEqual(await second.call({ action: "list" }), [], "the live owner's runs stay with it");
+    assert.ok(h.notifications.some((item) => /another Pi process .* owns this session's agents/.test(item.message)));
+    service.open("own");
+    await waitFor(() => h.reports.length === 1);
+  } finally { await second?.close(); await h.close(); }
+});
+
+test("restore skips a malformed record but keeps its ID, and keeps saved skill names until resume", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  let second;
+  try {
+    h.context.sessionManager = core.SessionManager.create(h.context.cwd, fixture());
+    writeRecord(h, 1, { skills: ["review"], state: "running" });
+    writeRecord(h, 2, { stats: null });
+    writeRecord(h, 3);
+    second = reloadExtension(h);
+    assert.deepEqual((await second.call({ action: "list" })).map((run) => [run.id, run.state]), [[1, "interrupted"], [3, "done"]]);
+    const saved = JSON.parse(readFileSync(join(h.agentDir, "mini-agents-runs", "agent-saved-1", "run.json"), "utf8"));
+    assert.deepEqual(saved.skills, ["review"], "skills survive restore before the skill list is known");
+    assert.equal((await second.call({ action: "start", name: "next", purpose: "Inspect tokens" })).id, 4, "the malformed record's ID is not reused");
+  } finally { await second?.close(); await h.close(); }
+});
+
+test("a run interrupted before its first model request restarts from its purpose under the same ID", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  let second;
+  try {
+    h.context.sessionManager = core.SessionManager.create(h.context.cwd, fixture());
+    writeRecord(h, 1, { state: "starting", activity: "Preparing", output: "" });
+    second = reloadExtension(h);
+    await second.call({ action: "message", id: 1, message: "Focus on the lexer" });
+    await waitFor(() => second.reports.length === 1);
+    assert.equal((await second.call({ action: "status", id: 1 })).state, "done");
+    const prompt = JSON.stringify(service.requests.at(-1).messages);
+    assert.match(prompt, /Saved purpose 1/);
+    assert.match(prompt, /Added when resuming: Focus on the lexer/);
+  } finally { await second?.close(); await h.close(); }
+});
+
+test("an interrupted PR review whose saved snapshot is gone refuses to resume on a new revision", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  let second;
+  try {
+    h.context.sessionManager = core.SessionManager.create(h.context.cwd, fixture());
+    writeRecord(h, 1, { state: "running", options: { readOnly: true, pr: true }, prSnapshot: { url: "https://github.com/o/p/pull/1", title: "t", body: "b",
+      baseSha: "a".repeat(40), headSha: "b".repeat(40), baseRepo: "o/p", headRepo: "o/p", diffPath: join(h.agentDir, "missing.diff") } });
+    second = reloadExtension(h);
+    await assert.rejects(second.call({ action: "message", id: 1, message: "continue" }), /saved PR snapshot is gone/);
+  } finally { await second?.close(); await h.close(); }
+});
+
+test("a fallback that also fails is the run's only retry", async () => {
+  const service = await modelServer("success", { ladder: true, fail: ["fixture-lite", "fixture-pro", "fixture-max", "fixture"], failStatus: 429 });
+  const h = commandHarness(service);
+  try {
+    await manage(h, { action: "start", name: "lookup", purpose: "Inspect the parser", model: "mini-fixture/fixture-lite" });
+    await waitFor(() => h.reports.length === 1);
+    assert.equal((await manage(h, { action: "status", id: 1 })).state, "failed");
+    assert.equal(new Set(service.requests.map((request) => request.model)).size, 2, "first model plus one fallback, nothing more");
+  } finally { await h.close(); }
+});
+
+test("a follow-up that hits a provider failure does not fall back to a model without the conversation", async () => {
+  const service = await modelServer("success", { ladder: true, failAfter: { "fixture-lite": 1 }, failStatus: 429 });
+  const h = commandHarness(service);
+  try {
+    await manage(h, { action: "start", name: "chat", purpose: "Inspect the parser", model: "mini-fixture/fixture-lite" });
+    await waitFor(() => h.reports.length === 1);
+    await manage(h, { action: "message", id: 1, message: "Elaborate on your previous answer" });
+    await waitFor(() => h.reports.length === 2);
+    const status = await manage(h, { action: "status", id: 1 });
+    assert.equal(status.state, "failed");
+    assert.equal(status.fallbackFrom, undefined);
+    assert.ok(service.requests.every((request) => request.model === "fixture-lite"));
+  } finally { await h.close(); }
+});
+
+test("a collapsed card's expand hint fits narrow terminals", () => {
+  const body = Array.from({ length: 20 }, (_, i) => `Line ${i}`).join("\n\n");
+  const lines = extension.messageCard(`✓ #1 x\n\n${body}`, "success", false, "ctrl+o to expand the full answer", 1, plain).render(28);
+  assert.ok(lines.every((line) => line.replace(/\x1b\[[0-9;]*m/g, "").length <= 28), lines.join("\n"));
+});
+
+test("after a failed retry, the saved run and a follow-up keep the first answer's conversation", async () => {
+  const service = await modelServer("success", { ladder: true, fail: ["fixture-pro"], confidence: { "fixture-lite": "low" } });
+  const h = commandHarness(service);
+  try {
+    savedSession(h);
+    await manage(h, { action: "start", name: "lookup", purpose: "list the files in src UNIQUE-FIRST" });
+    await waitFor(() => h.reports.length === 1);
+    const folder = dirname((await manage(h, { action: "status", id: 1 })).reportPath);
+    const record = JSON.parse(readFileSync(join(folder, "run.json"), "utf8"));
+    assert.equal(record.model, "mini-fixture/fixture-lite");
+    assert.match(readFileSync(record.sessionFile, "utf8"), /No actionable findings/, "the record points at the kept answer's conversation");
+    await manage(h, { action: "message", id: 1, message: "Now the tests" });
+    await waitFor(() => h.reports.length === 2);
+    const history = JSON.stringify(service.requests.at(-1).messages);
+    assert.equal(service.requests.at(-1).model, "fixture-lite");
+    assert.match(history, /UNIQUE-FIRST/);
+    assert.match(history, /No actionable findings/);
   } finally { await h.close(); }
 });

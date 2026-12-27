@@ -32,9 +32,6 @@ export interface Job {
   /** Output tokens and cost, summed over completed model responses. */
   tokens: number;
   cost: number;
-  /** Input tokens sent, including cached ones, and completed model responses. */
-  inputTokens: number;
-  turns: number;
   /** Stated by the child's last line, `Confidence: high|medium|low`. Set when the run finishes. */
   confidence?: Confidence;
   /** Why the latest assistant response ended, such as `stop` or `toolUse`. Only `stop` is a complete answer. */
@@ -67,7 +64,7 @@ const CONTEXT_LIMIT = 60_000;
 export const NO_OUTPUT = "_No output returned._";
 
 export function makeJob(name: string, purpose: string): Job {
-  return { name, instructions: purpose, state: "starting", activity: "Preparing", output: "", log: [], draft: "", inbox: [], tokens: 0, cost: 0, inputTokens: 0, turns: 0 };
+  return { name, instructions: purpose, state: "starting", activity: "Preparing", output: "", log: [], draft: "", inbox: [], tokens: 0, cost: 0 };
 }
 
 /** Add one completed model response's output tokens and cost. O(1); missing or non-numeric fields count as zero. */
@@ -105,7 +102,7 @@ export function formatCost(cost: number): string {
 /** What a run shows, copied out of the live run so rendering stays a pure function. */
 export interface AgentView {
   id: number; name: string; state: State; activity: string; question?: string;
-  model: string; tier?: Tier; thinking: ThinkingLevel; elapsedMs: number; tokens: number; cost: number; turns: number;
+  model: string; tier?: Tier; thinking: ThinkingLevel; elapsedMs: number; tokens: number; cost: number;
   confidence?: Confidence; escalatedFrom?: string; fallbackFrom?: string;
 }
 export const CONFIDENCE_COLOR: Record<Confidence, ThemeColor> = { high: "success", medium: "warning", low: "error" };
@@ -215,8 +212,7 @@ export function jobLog(job: Job): string[] {
 }
 
 /**
- * One line per agent: `◐ #2 review · t7 · 1m12s · ↓38K · reading parser.ts`. `t7` counts model
- * responses. The model shows only after a retry moved the run, as `↻ model`. A finished agent shows its
+ * One line per agent: `◐ #2 review · 1m12s · ↓38K · reading parser.ts`. The model shows only after a retry moved the run, as `↻ model`. A finished agent shows its
  * stated confidence. The activity takes whatever room is left, and the result never exceeds width.
  */
 export function agentLine(view: AgentView, width: number, paint: Paint): string {
@@ -225,7 +221,6 @@ export function agentLine(view: AgentView, width: number, paint: Paint): string 
   const sep = paint("dim", " · ");
   const parts = [`${paint(glyphColor, glyph)} ${paint("accent", `#${view.id}`)} ${truncateToWidth(view.name, 24)}`];
   if (view.escalatedFrom || view.fallbackFrom) parts.push(paint(view.tier ? TIER_COLOR[view.tier] : "muted", `↻ ${view.model}`));
-  if (view.turns > 0) parts.push(paint("muted", `t${view.turns}`));
   parts.push(paint("muted", elapsed(view.elapsedMs)));
   if (view.tokens > 0) parts.push(paint("muted", tokenLabel(view.tokens)));
   if (view.confidence) parts.push(paint(CONFIDENCE_COLOR[view.confidence], view.confidence));

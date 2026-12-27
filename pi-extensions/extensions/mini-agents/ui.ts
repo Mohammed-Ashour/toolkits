@@ -238,7 +238,7 @@ export function messageCard(text: string, color: Parameters<Theme["fg"]>[0], exp
     render(width: number): string[] {
       const lines = markdown.render(width);
       if (expanded || lines.length <= CARD_LINES + 1) return [...lines];
-      return [...lines.slice(0, CARD_LINES), theme.fg("dim", `… ${lines.length - CARD_LINES} more lines · ${expandHint}`)];
+      return [...lines.slice(0, CARD_LINES), theme.fg("dim", truncateToWidth(`… ${lines.length - CARD_LINES} more lines · ${expandHint}`, Math.max(1, width)))];
     },
     invalidate(): void { markdown.invalidate(); },
   });
