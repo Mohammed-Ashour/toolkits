@@ -75,7 +75,15 @@ export function registerAgentTool(pi: ExtensionAPI, m: Manager): void {
         }
       } else if (params.action === "list") result = [...m.runs.values()].map(m.summary);
       else if (params.action === "apply") { const run = m.find(params.id); result = { ...m.summary(run), applied: await m.apply(run) }; }
-      else if (params.action === "discard") { const run = m.find(params.id); await m.discard(run); result = { ...m.summary(run), discarded: true }; }
+      else if (params.action === "discard") {
+        const run = m.find(params.id);
+        // Deleting a branch is the user's call: the model's request is confirmed in the terminal UI.
+        if (ctx.mode !== "tui" || !await ctx.ui.confirm(`Discard #${run.id} ${run.job.name}?`, "The main agent asks to remove its worktree and delete its branch, with any work not applied.")) {
+          throw new Error("The user did not confirm the discard. The worktree and branch were kept.");
+        }
+        const { branchDeleted } = await m.discard(run);
+        result = { ...m.summary(run), discarded: true, branchDeleted };
+      }
       else {
         const run = m.find(params.id);
         if (params.action === "stop") m.stop(run);

@@ -15,7 +15,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { readGithubData, readPrFile, type PrSnapshot } from "./github.ts";
 import type { ContextLevel } from "./context.ts";
-import { worktreeArgs, worktreeCwd, type Worktree } from "./worktree.ts";
+import { assertInWorktree, worktreeArgs, worktreeCwd, type Worktree } from "./worktree.ts";
 import { activityFor, addLog, addUsage, contentText, describeArgs, ICON, progressText, type AgentOptions, type Job, type ThinkingLevel } from "./text.ts";
 
 type Settings = ReturnType<ExtensionAPI["getSettings"]>;
@@ -281,7 +281,11 @@ export async function runJob(
       });
       const helpers = [gitTool, githubTool, ...(resources.prSnapshot ? [prTool] : [])];
       const worktree = resources.worktree;
-      const rewrite = worktree ? (name: string, args: Record<string, unknown>) => worktreeArgs(name, args, worktree, cwd) : undefined;
+      const rewrite = worktree ? (name: string, args: Record<string, unknown>) => {
+        const moved = worktreeArgs(name, args, worktree, cwd);
+        assertInWorktree(name, moved, worktree);
+        return moved;
+      } : undefined;
       const parentTools = writable ? createParentTools(resources.parent!, signal, options.tools, rewrite)
         .filter((tool) => !helpers.some((helper) => helper.name === tool.name)
           && !(options.web && WEB_TOOLS.includes(tool.name))) : [];

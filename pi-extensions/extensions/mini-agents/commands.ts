@@ -99,8 +99,9 @@ export function registerCommands(pi: ExtensionAPI, m: Manager, configCommand: (c
   }
   async function discard(ctx: ExtensionContext, run: Run): Promise<void> {
     if (!await ctx.ui.confirm(`Discard #${run.id} ${run.job.name}?`, "Removes its worktree and deletes its branch, with any work not applied.")) return;
-    await m.discard(run);
-    ctx.ui.notify(`Discarded the worktree and branch of #${run.id} ${run.job.name}.`, "info");
+    const { branchDeleted } = await m.discard(run);
+    ctx.ui.notify(branchDeleted ? `Discarded the worktree and branch of #${run.id} ${run.job.name}.`
+      : `Removed #${run.id}'s worktree record. Its branch was kept: Git no longer had it checked out there, so it may not be the agent's.`, "info");
   }
 
   const help = [

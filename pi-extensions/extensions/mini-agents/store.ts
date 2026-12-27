@@ -166,6 +166,8 @@ export function pruneRunFolders(root: string, keepDays: number, now = Date.now()
   for (const entry of readdirSync(root, { withFileTypes: true })) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     const directory = join(root, entry.name);
+    // A worktree folder may hold work, whatever the record says (or if there is none): Git cleanup is discard's job.
+    if (existsSync(join(directory, "worktree"))) continue;
     const value = readJson(directory) as Record<string, unknown> | undefined;
     let finished: number;
     if (value && typeof value === "object") {

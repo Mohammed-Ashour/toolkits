@@ -36,6 +36,8 @@ export interface Run {
   deadline?: number;
   /** Set when a retry failed and the first answer was kept. */
   retryFailure?: string;
+  /** True while its worktree is being discarded; messages are refused meanwhile. */
+  discarding?: boolean;
   /** True once the run used its one retry (fallback or escalation), whether or not it succeeded. */
   retried?: boolean;
   /** Skill names the caller chose. A restored run resolves them against the session's skills when resumed. */
@@ -118,7 +120,7 @@ export interface Manager {
   /** Applies a settled worktree run's branch to the launch checkout, uncommitted. */
   apply(run: Run): Promise<{ files: string[]; conflicts: string[] }>;
   /** Removes a settled run's worktree and deletes its branch. */
-  discard(run: Run): Promise<void>;
+  discard(run: Run): Promise<{ branchDeleted: boolean }>;
   summary(run: Run): Record<string, unknown>;
   briefView(run: Run): Record<string, unknown>;
   answerOf(run: Run): string | undefined;

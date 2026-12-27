@@ -4,8 +4,10 @@
  * points their arguments at the worktree.
  */
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync, mkdirSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export interface Worktree {
   /** The worktree's root, `<run folder>/worktree`. */
@@ -21,10 +23,12 @@ export interface Worktree {
 const DIFF = ["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-color", "--src-prefix=a/", "--dst-prefix=b/"];
 
 interface GitResult { code: number; stdout: Buffer; stderr: string }
+/** No repository hooks run for these automated commands: worktree creation, snapshot commits, merges. */
+const NO_HOOKS = ["-c", "core.hooksPath=/dev/null"];
 /** Runs git without a shell. Never throws: a failure has a non-zero code and its message in stderr. */
 function git(args: string[], cwd: string, input?: Buffer): Promise<GitResult> {
   return new Promise((resolve) => {
-    const child = execFile("git", args, { cwd, encoding: "buffer", maxBuffer: 256 * 1024 * 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } },
+    const child = execFile("git", [...NO_HOOKS, ...args], { cwd, encoding: "buffer", maxBuffer: 256 * 1024 * 1024, env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" } },
       (error, stdout, stderr) => resolve({ code: error ? (typeof error.code === "number" ? error.code : 1) : 0, stdout, stderr: stderr.toString() || (error?.message ?? "") }));
     child.stdin?.end(input);
   });
@@ -74,6 +78,26 @@ export function worktreeArgs(tool: string, args: Record<string, unknown>, worktr
   return inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside) ? args : { ...args, path: join(worktree.path, inside) };
 }
 
+/**
+ * Throws when a write or edit would land outside the worktree, following symlinks, so the agent's
+ * changes stay on its branch. Reads and searches may look anywhere the parent allows.
+ */
+export function assertInWorktree(tool: string, args: Record<string, unknown>, worktree: Pick<Worktree, "path">): void {
+  if ((tool !== "write" && tool !== "edit") || typeof args.path !== "string") return;
+  const real = (path: string): string => {
+    let current = resolve(path);
+    const rest: string[] = [];
+    // A file the write creates doesn't exist yet: resolve its nearest existing folder.
+    while (!existsSync(current) && dirname(current) !== current) { rest.unshift(current.slice(dirname(current).length + 1)); current = dirname(current); }
+    return join(realpathSync(current), ...rest);
+  };
+  const root = real(worktree.path);
+  const inside = relative(root, real(args.path));
+  if (inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) {
+    throw new Error(`${tool} outside the worktree is not allowed: ${args.path}. Work inside ${worktree.path}.`);
+  }
+}
+
 /** Stages everything and commits it, with the repository's identity or a fallback. Returns the short commit, or undefined with nothing to commit. */
 async function commitAll(path: string, message: string): Promise<string | undefined> {
   await gitOk(["add", "-A"], path);
@@ -88,17 +112,16 @@ async function commitAll(path: string, message: string): Promise<string | undefi
 }
 
 /**
- * Creates `<directory>/worktree` on a new branch `mini-agents/<id>-<slug>` from the launch HEAD, then
+ * Creates `<directory>/worktree` on a new branch `mini-agents/<id>-<slug>-<random>` from the launch HEAD, then
  * carries the checkout's uncommitted tracked changes over as one commit, which becomes the base, so the
  * branch's diff holds only the agent's work. Untracked files are not carried.
  */
 export async function createWorktree(launchCwd: string, directory: string, id: number, name: string): Promise<Worktree> {
   const checkout = checkoutRoot(launchCwd);
   const head = (await gitOk(["rev-parse", "--verify", "HEAD"], checkout)).trim();
-  const stem = `mini-agents/${id}-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "agent"}`;
-  // Run IDs start again in each main session, so an older branch may already have the name.
-  let branch = stem;
-  for (let n = 2; (await git(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], checkout)).code === 0; n++) branch = `${stem}-${n}`;
+  // Run IDs start again in each main session, and sessions run side by side, so a random part keeps names unique.
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "agent";
+  const branch = `mini-agents/${id}-${slug}-${randomBytes(3).toString("hex")}`;
   const path = join(directory, "worktree");
   await gitOk(["worktree", "add", "--quiet", "-b", branch, path, head], checkout);
   const changes = (await git([...DIFF, "HEAD"], checkout)).stdout;
@@ -116,30 +139,76 @@ export async function commitWorktree(worktree: Worktree, message: string): Promi
   return { commit, stat };
 }
 
+/** A file's bytes at a commit, or undefined when it doesn't exist there. */
+async function blob(rev: string, path: string, cwd: string): Promise<Buffer | undefined> {
+  const result = await git(["show", `${rev}:${path}`], cwd);
+  return result.code === 0 ? result.stdout : undefined;
+}
+
 /**
- * Applies the branch's work (`<base>..<branch>`) to the launch checkout with `git apply --3way`, leaving it
- * uncommitted. Returns the files changed and those left with conflict markers; any other failure throws.
+ * Brings the branch's work (`<base>..<branch>`) into the launch checkout's working tree, file by file
+ * with a three-way merge against what is there now, so the user's own uncommitted edits are kept and the
+ * index is never touched. A file that can't merge cleanly gets conflict markers (or, if binary or deleted
+ * on one side, is left as it is) and is listed in `conflicts`.
  */
 export async function applyWorktree(worktree: Worktree): Promise<{ files: string[]; conflicts: string[] }> {
   const range = `${worktree.base}..${worktree.branch}`;
-  const files = (await gitOk(["diff", "--name-only", "-z", range], worktree.checkout)).split("\0").filter(Boolean);
-  if (!files.length) return { files, conflicts: [] };
-  const patch = (await git([...DIFF, range], worktree.checkout)).stdout;
-  const result = await git(["apply", "--3way"], worktree.checkout, patch);
-  const conflicts = [...result.stderr.matchAll(/^U (.+)$/gm)].map((match) => match[1]!);
-  if (result.code !== 0 && !conflicts.length) throw new Error(`git apply failed: ${result.stderr.trim()}`);
+  const listed = (await gitOk(["diff", "--name-status", "--no-renames", "-z", range], worktree.checkout)).split("\0").filter(Boolean);
+  const binary = new Set((await gitOk(["diff", "--numstat", "--no-renames", "-z", range], worktree.checkout)).split("\0")
+    .filter((entry) => entry.startsWith("-\t-\t")).map((entry) => entry.slice(4)));
+  const files: string[] = [];
+  const conflicts: string[] = [];
+  const scratch = mkdtempSync(join(tmpdir(), "mini-agents-apply-"));
+  try {
+    for (let i = 0; i + 1 < listed.length; i += 2) {
+      const file = listed[i + 1]!;
+      files.push(file);
+      const target = join(worktree.checkout, file);
+      const [base, theirs] = await Promise.all([blob(worktree.base, file, worktree.checkout), blob(worktree.branch, file, worktree.checkout)]);
+      const ours = existsSync(target) ? readFileSync(target) : undefined;
+      if (ours && theirs && ours.equals(theirs)) continue;
+      // Unchanged here since launch: take the agent's version as is.
+      if (base ? ours?.equals(base) : !ours) {
+        if (theirs) { mkdirSync(dirname(target), { recursive: true }); writeFileSync(target, theirs); } else if (ours) unlinkSync(target);
+        continue;
+      }
+      if (!ours || !theirs || binary.has(file)) { conflicts.push(file); continue; }
+      const paths = ["ours", "base", "theirs"].map((name) => join(scratch, name));
+      writeFileSync(paths[0]!, ours); writeFileSync(paths[1]!, base ?? ""); writeFileSync(paths[2]!, theirs);
+      const merged = await git(["merge-file", "-p", "-L", "yours", "-L", "launch", "-L", `${worktree.branch}`, ...paths], worktree.checkout);
+      if (merged.code < 0 || merged.code > 127) throw new Error(`git merge-file failed for ${file}: ${merged.stderr.trim()}`);
+      writeFileSync(target, merged.stdout);
+      if (merged.code > 0) conflicts.push(file);
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
   return { files, conflicts };
 }
 
-/** Removes the worktree and deletes its branch. A worktree folder already gone is pruned. */
-export async function discardWorktree(worktree: Worktree): Promise<void> {
-  const removed = await git(["worktree", "remove", "--force", worktree.path], worktree.checkout);
-  if (removed.code !== 0) {
-    if (existsSync(worktree.path)) throw new Error(`git worktree remove failed: ${removed.stderr.trim()}`);
+/** True when Git still has `worktree` registered at its path, on its branch. */
+async function registered(worktree: Worktree): Promise<boolean> {
+  const list = (await git(["worktree", "list", "--porcelain", "-z"], worktree.checkout)).stdout.toString().split("\0\0");
+  const real = (path: string): string => { try { return realpathSync(path); } catch { return resolve(path); } };
+  return list.some((block) => {
+    const fields = block.split("\0");
+    return fields.includes(`branch refs/heads/${worktree.branch}`) && fields.some((field) => field.startsWith("worktree ") && real(field.slice(9)) === real(worktree.path));
+  });
+}
+
+/**
+ * Removes the worktree and deletes its branch, but only while Git still has that worktree on that branch:
+ * a branch of the same name that someone recreated is never deleted. Returns whether the branch was deleted.
+ */
+export async function discardWorktree(worktree: Worktree): Promise<{ branchDeleted: boolean }> {
+  if (!(await registered(worktree))) {
     await git(["worktree", "prune"], worktree.checkout);
+    if (existsSync(worktree.path)) throw new Error(`${worktree.path} is no longer a Git worktree of branch ${worktree.branch}; it was left in place.`);
+    return { branchDeleted: false };
   }
+  const removed = await git(["worktree", "remove", "--force", worktree.path], worktree.checkout);
+  if (removed.code !== 0) throw new Error(`git worktree remove failed: ${removed.stderr.trim()}`);
   const deleted = await git(["branch", "-D", worktree.branch], worktree.checkout);
-  if (deleted.code !== 0 && (await git(["rev-parse", "--verify", "--quiet", `refs/heads/${worktree.branch}`], worktree.checkout)).code === 0) {
-    throw new Error(`git branch -D failed: ${deleted.stderr.trim()}`);
-  }
+  if (deleted.code !== 0) throw new Error(`git branch -D failed: ${deleted.stderr.trim()}`);
+  return { branchDeleted: true };
 }

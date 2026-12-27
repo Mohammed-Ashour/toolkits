@@ -684,6 +684,9 @@ export default function miniAgents(pi: ExtensionAPI): void {
     if (run.job.state === "interrupted") {
       if (run.options.pr && !run.resources.prSnapshot) throw new Error("This agent's saved PR snapshot is gone, so it can't resume on the same revision. Start a fresh review.");
     } else if (run.controller.signal.aborted || ["failed", "cancelled"].includes(run.job.state)) throw new Error("This agent is closed. Start a new agent.");
+    // Finished but not yet settled: its report or worktree commit is still being written.
+    if (!active(run) && !run.settled) throw new Error(`Mini-agent #${run.id} is still finishing. Message it again in a moment.`);
+    if (run.discarding) throw new Error(`Mini-agent #${run.id}'s worktree is being discarded.`);
     if (active(run) || run.options.readOnly !== false) return;
     if (run.options.isolation !== "worktree") ensureWriterAvailable(run);
     else if (!run.resources.worktree || !existsSync(run.resources.worktree.path)) throw new Error("This agent's worktree is gone. Start a new agent.");
@@ -695,23 +698,34 @@ export default function miniAgents(pi: ExtensionAPI): void {
     if (worktree) return worktree;
     throw new Error(run.options.isolation === "worktree" ? `Mini-agent #${run.id}'s worktree was discarded.` : `Mini-agent #${run.id} has no worktree. Only writers started with isolation "worktree" have one.`);
   }
-  async function discard(run: Run): Promise<void> {
-    await discardWorktree(settledWorktree(run));
-    run.resources.worktree = undefined;
-    persist(run);
-    refresh();
+  /** Removes a settled run's worktree, and its branch while Git still has it there. Messages wait until it is done. */
+  async function discard(run: Run): Promise<{ branchDeleted: boolean }> {
+    const worktree = settledWorktree(run);
+    run.discarding = true;
+    try {
+      const outcome = await discardWorktree(worktree);
+      run.resources.worktree = undefined;
+      persist(run);
+      return outcome;
+    } finally {
+      run.discarding = false;
+      refresh();
+    }
   }
   function message(run: Run, text: string, ctx?: ExtensionContext): void {
     if (!text.trim()) throw new Error("A message cannot be blank.");
     ensureMessageable(run);
-    if (run.job.state === "interrupted") {
-      // A restored run takes the current session's context; a writer needs the tool call's checked executor.
-      run.context = ctx ?? uiContext;
+    // A restored run takes the current session's context, and a restored writer the tool call's checked
+    // executor, whether it was interrupted or had finished.
+    if (!run.context && !active(run)) {
       if (run.options.readOnly === false) {
         const parent = ctx && "executeTool" in ctx ? ctx as ExtensionToolContext : undefined;
         if (!parent) throw new Error("Resume a writable agent with the mini_agents message action.");
         run.resources.parent = parent;
       }
+      run.context = ctx ?? uiContext;
+    }
+    if (run.job.state === "interrupted") {
       const found = skills.filter((skill) => run.skillNames.includes(skill.name));
       const missing = run.skillNames.filter((name) => !found.some((skill) => skill.name === name));
       if (missing.length) addLog(run.job, `skills no longer available: ${missing.join(", ")}`);

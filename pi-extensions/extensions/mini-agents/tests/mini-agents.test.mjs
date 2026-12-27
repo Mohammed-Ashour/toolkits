@@ -1747,24 +1747,25 @@ test("worktree writers run at once on their own branches, then apply, conflict a
     assert.ok(h.parentCalls.includes("write"), "edits go through the parent's checked tools");
     const [alpha, beta] = [await manage(h, { action: "status", id: 1 }), await manage(h, { action: "status", id: 2 })];
     assert.deepEqual([alpha.state, beta.state], ["done", "done"]);
-    assert.equal(alpha.worktree.branch, "mini-agents/1-alpha");
-    assert.equal(beta.worktree.branch, "mini-agents/2-beta");
+    assert.match(alpha.worktree.branch, /^mini-agents\/1-alpha-[0-9a-f]{6}$/);
+    assert.match(beta.worktree.branch, /^mini-agents\/2-beta-[0-9a-f]{6}$/);
+    const [alphaBranch, betaBranch] = [alpha.worktree.branch, beta.worktree.branch];
     assert.equal(readFileSync(join(alpha.worktree.path, "carried.txt"), "utf8"), "uncommitted\n");
     assert.equal(existsSync(join(alpha.worktree.path, "untracked.txt")), false);
-    assert.equal(git("show", "mini-agents/1-alpha:shared.txt"), "alpha\n");
-    assert.equal(git("show", "mini-agents/2-beta:shared.txt"), "beta\n");
-    assert.equal(git("log", "-1", "--format=%s", "mini-agents/1-alpha").trim(), "mini-agent #1: alpha");
+    assert.equal(git("show", `${alphaBranch}:shared.txt`), "alpha\n");
+    assert.equal(git("show", `${betaBranch}:shared.txt`), "beta\n");
+    assert.equal(git("log", "-1", "--format=%s", alphaBranch).trim(), "mini-agent #1: alpha");
     assert.equal(readFileSync(join(h.context.cwd, "shared.txt"), "utf8"), "base\n", "the launch checkout is untouched");
-    assert.deepEqual(git("diff", "--name-only", `${alpha.worktree.base}..mini-agents/1-alpha`).trim().split("\n"), ["shared.txt"], "carried changes are in the base, not the agent's work");
+    assert.deepEqual(git("diff", "--name-only", `${alpha.worktree.base}..${alphaBranch}`).trim().split("\n"), ["shared.txt"], "carried changes are in the base, not the agent's work");
     const prompt = JSON.stringify(service.requests.find((request) => JSON.stringify(request).includes("named alpha")));
     assert.match(prompt, /isolated Git worktree/);
-    assert.match(prompt, /Your worktree: .* on branch mini-agents\/\d-\w+/);
+    assert.match(prompt, /Your worktree: .* on branch mini-agents\/\d-[\w-]+/);
     assert.match(prompt, /untracked files were not copied/);
     assert.match(prompt, new RegExp(`Launch directory: ${alpha.worktree.path}`));
     const report = readFileSync(alpha.reportPath, "utf8");
-    assert.match(report, /branch `mini-agents\/1-alpha` · worktree `.*` · committed \w+ · untracked files were not carried/);
+    assert.match(report, /branch `mini-agents\/1-alpha-[0-9a-f]{6}` · worktree `.*` · committed \w+ · untracked files were not carried/);
     assert.match(report, /1 file changed/);
-    assert.match(h.reports.find((item) => item.details.id === 1).content, /Worktree: branch `mini-agents\/\d-\w+` · worktree .* 1 file changed/);
+    assert.match(h.reports.find((item) => item.details.id === 1).content, /Worktree: branch `mini-agents\/\d-[\w-]+` · worktree .* 1 file changed/);
     const saved = JSON.parse(readFileSync(join(dirname(alpha.reportPath), "run.json"), "utf8"));
     assert.deepEqual(saved.worktree, alpha.worktree);
     // Apply and discard wait for the run to settle.
@@ -1773,7 +1774,7 @@ test("worktree writers run at once on their own branches, then apply, conflict a
     await assert.rejects(manage(h, { action: "discard", id: 1 }), /still running/);
     service.open("follow");
     await waitFor(() => h.reports.length === 4);
-    assert.equal(git("show", "mini-agents/1-alpha:shared.txt"), "gamma\n", "a follow-up continues in the same worktree");
+    assert.equal(git("show", `${alphaBranch}:shared.txt`), "gamma\n", "a follow-up continues in the same worktree");
 
     const applied = await manage(h, { action: "apply", id: 1 });
     assert.deepEqual(applied.applied, { files: ["shared.txt"], conflicts: [] });
@@ -1786,7 +1787,7 @@ test("worktree writers run at once on their own branches, then apply, conflict a
 
     await manage(h, { action: "discard", id: 1 });
     assert.equal(existsSync(alpha.worktree.path), false);
-    assert.equal(git("branch", "--list", "mini-agents/1-alpha"), "");
+    assert.equal(git("branch", "--list", alphaBranch), "");
     await assert.rejects(manage(h, { action: "apply", id: 1 }), /worktree was discarded/);
     await assert.rejects(manage(h, { action: "message", id: 1, message: "more" }), /worktree is gone/);
     await command(h, "discard 2");
@@ -1809,6 +1810,6 @@ test("a saved worktree writer is restored with its worktree fields", async () =>
     assert.deepEqual(status.worktree, worktree);
     assert.equal(status.options.isolation, "worktree");
     await assert.rejects(second.call({ action: "apply", id: 2 }), /Unknown/);
-    await assert.rejects(second.call({ action: "discard", id: 1 }), /git worktree remove failed|not a git repository/i);
+    await assert.rejects(second.call({ action: "discard", id: 1 }), /no longer a Git worktree|git worktree remove failed|not a git repository/i);
   } finally { await second?.close(); await h.close(); }
 });
