@@ -1,29 +1,74 @@
 /** Overlay components: the dashboard, the full-log view and the searchable menu. */
-import type { Theme } from "@earendil-works/pi-coding-agent";
+import { getMarkdownTheme, type Theme } from "@earendil-works/pi-coding-agent";
 import {
-  fuzzyFilter, Input, Key, matchesKey, SelectList, truncateToWidth, wrapTextWithAnsi,
+  Box, fuzzyFilter, Markdown, Spacer, Text, Input, Key, matchesKey, SelectList, truncateToWidth, visibleWidth, wrapTextWithAnsi,
   type Component, type Focusable, type SelectItem, type TUI,
 } from "@earendil-works/pi-tui";
-import { agentLine, formatCost, isLive, jobLog, progressText, tokenLabel, type AgentView, type Job, type Paint } from "./text.ts";
+import {
+  agentLine, CONFIDENCE_COLOR, formatCost, isLive, jobLog, progressText, STATE_COLOR, THINKING_COLOR, TIER_COLOR, tokenLabel,
+  type AgentView, type Job, type Paint,
+} from "./text.ts";
 
 export type DashboardAction = { kind: "log" | "message" | "reply" | "stop"; id: number } | { kind: "stopAll" };
+
+/** What the dashboard's detail pane shows for the selected agent, beyond its row. */
+export interface AgentDetail {
+  purpose: string;
+  context: string;
+  skills: string[];
+  /** `7 turns · model 41s · 12 tools 3s · in 120K · out 4.1K`. */
+  stats: string;
+  /** The newest log lines while live, the answer once finished, or the reason it stopped. */
+  recent: string[];
+}
+
 /** Footer keys for the selected row. `r` appears only with a pending question; `s` only while the agent is live. */
 function dashboardHint(row: AgentView | undefined): string {
   return [
-    "↑↓ select", "Enter log", "m message",
+    "↑↓ select", "Enter log", row?.state === "interrupted" ? "m resume" : "m message",
     ...(row?.question ? ["r reply"] : []),
     ...(row && isLive(row.state) ? ["s stop"] : []),
     "x stop active", "Esc close",
   ].join(" · ");
 }
 
+/** Pads or cuts a line to exactly `width` columns, so two columns line up. */
+function fit(line: string, width: number): string {
+  const cut = truncateToWidth(line, width);
+  return cut + " ".repeat(Math.max(0, width - visibleWidth(cut)));
+}
+
+/** The detail pane for one agent, wrapped to `width`. */
+export function detailLines(view: AgentView, detail: AgentDetail | undefined, width: number, paint: Paint): string[] {
+  const wrap = (text: string, color: Parameters<Paint>[0], max: number): string[] =>
+    wrapTextWithAnsi(progressText(text) || " ", Math.max(10, width)).slice(0, max).map((line) => paint(color, line));
+  const moved = view.fallbackFrom ? ` · ↻ fell back from ${view.fallbackFrom}` : view.escalatedFrom ? ` · ↻ escalated from ${view.escalatedFrom}` : "";
+  const cost = formatCost(view.cost);
+  const lines = [
+    `${paint("accent", `#${view.id} ${view.name}`)} ${paint(STATE_COLOR[view.state], `· ${view.state}`)}${view.confidence ? paint(CONFIDENCE_COLOR[view.confidence], ` · confidence ${view.confidence}`) : ""}`,
+    `${paint(view.tier ? TIER_COLOR[view.tier] : "muted", view.model)} ${paint(THINKING_COLOR[view.thinking], `· ${view.thinking}`)}${paint("muted", moved)}`,
+  ];
+  if (!detail) return lines.map((line) => truncateToWidth(line, width));
+  lines.push(paint("muted", `context ${detail.context} · skills ${detail.skills.length ? detail.skills.join(", ") : "none"}`));
+  lines.push(...wrap(detail.purpose, "text", 3));
+  lines.push(paint("muted", `${detail.stats}${cost ? ` · ${cost}` : ""}`));
+  const label = view.question ? "question" : isLive(view.state) ? "latest" : view.state === "done" ? "answer" : "reason";
+  lines.push(paint("dim", `─ ${label} ${"─".repeat(Math.max(0, width - label.length - 3))}`));
+  const recent = view.question ? [view.question] : detail.recent;
+  lines.push(...recent.flatMap((line) => wrapTextWithAnsi(progressText(line) || " ", Math.max(10, width))).slice(-6)
+    .map((line) => paint(view.question ? "warning" : "muted", line)));
+  return lines.map((line) => truncateToWidth(line, width));
+}
+
 /**
- * Overlay listing every agent. Rows come from `rows()` at each render, so state stays live.
+ * Overlay listing every agent, with a detail pane for the selected one: beside the list in wide
+ * terminals, below it in narrow ones. Rows come from `rows()` at each render, so state stays live.
  * Keys resolve to one DashboardAction and close the overlay; the caller acts and reopens it.
  * A key that does not apply to the selected row leaves the dashboard open and shows a notice.
  */
 export function createDashboard(options: {
-  rows: () => AgentView[]; selected?: number; tui: Pick<TUI, "requestRender"> & { terminal?: { rows: number } };
+  rows: () => AgentView[]; detail: (id: number) => AgentDetail | undefined; selected?: number;
+  tui: Pick<TUI, "requestRender"> & { terminal?: { rows: number } };
   theme: Pick<Theme, "fg">; done: (action?: DashboardAction) => void;
 }): Component & { dispose(): void } {
   const { rows, tui, theme } = options;
@@ -31,7 +76,8 @@ export function createDashboard(options: {
   let selected = options.selected;
   let notice = "";
   let closed = false;
-  const timer = setInterval(() => tui.requestRender(), 1000);
+  // Elapsed times only change while an agent is live; otherwise only keys redraw.
+  const timer = setInterval(() => { if (rows().some((row) => isLive(row.state))) tui.requestRender(); }, 1000);
   const finish = (action?: DashboardAction): void => {
     if (closed) return;
     closed = true;
@@ -45,22 +91,24 @@ export function createDashboard(options: {
       const list = rows();
       const index = indexOf(list);
       const run = list[index];
-      const view = height();
-      const start = Math.min(Math.max(0, index - Math.floor(view / 2)), Math.max(0, list.length - view));
-      const active = list.filter((row) => row.state === "starting" || row.state === "running").length;
+      const active = list.filter((row) => isLive(row.state)).length;
       const tokens = list.reduce((sum, row) => sum + row.tokens, 0);
       const cost = formatCost(list.reduce((sum, row) => sum + row.cost, 0));
-      const body = list.length
-        ? list.slice(start, start + view).map((row, offset) => {
-          const current = start + offset === index;
-          return `${current ? paint("accent", "› ") : "  "}${agentLine(row, Math.max(1, width - 2), paint)}`;
-        })
-        : [paint("muted", "No mini-agents yet. Start one with /mini-agents name: purpose.")];
-      return [
-        `${paint("accent", "Mini-agents")} ${paint("muted", `· ${active} active · ${list.length} total${tokens > 0 ? ` · ${tokenLabel(tokens)}` : ""}${cost ? ` · ${cost}` : ""}`)}`,
-        ...body,
-        notice ? paint("warning", notice) : paint("muted", dashboardHint(run)),
-      ].map((line) => truncateToWidth(line, width));
+      const header = `${paint("accent", "Mini-agents")} ${paint("muted", `· ${active} active · ${list.length} total${tokens > 0 ? ` · ${tokenLabel(tokens)}` : ""}${cost ? ` · ${cost}` : ""}`)}`;
+      const footer = notice ? paint("warning", notice) : paint("muted", dashboardHint(run));
+      if (!run) return [header, paint("muted", "No mini-agents yet. Start one with /mini-agents name: purpose, or ask the main agent."), footer].map((line) => truncateToWidth(line, width));
+      const wide = width >= 100;
+      const listWidth = wide ? Math.min(56, Math.floor(width * 0.45)) : width;
+      const paneWidth = wide ? width - listWidth - 3 : width;
+      const pane = detailLines(run, options.detail(run.id), paneWidth, paint);
+      const view = Math.max(3, wide ? height() : height() - pane.length - 1);
+      const start = Math.min(Math.max(0, index - Math.floor(view / 2)), Math.max(0, list.length - view));
+      const body = list.slice(start, start + view).map((row, offset) =>
+        `${start + offset === index ? paint("accent", "› ") : "  "}${agentLine(row, Math.max(1, listWidth - 2), paint)}`);
+      const lines = wide
+        ? Array.from({ length: Math.min(height(), Math.max(body.length, pane.length)) }, (_, i) => `${fit(body[i] ?? "", listWidth)}${paint("dim", " │ ")}${pane[i] ?? ""}`)
+        : [...body, paint("dim", "─".repeat(width)), ...pane];
+      return [header, ...lines, footer].map((line) => truncateToWidth(line, width));
     },
     handleInput(data: string): void {
       const list = rows();
@@ -168,4 +216,31 @@ export function createSearchMenu(
     },
     invalidate(): void { search.invalidate(); list.invalidate(); },
   };
+}
+
+/** Lines of a collapsed result card's body; the rest shows on expand. */
+export const CARD_LINES = 8;
+
+/**
+ * A result or question in the chat: the first line of `text` as a colored header, the rest as Markdown,
+ * collapsed to CARD_LINES unless expanded. Only the display changes; the model still reads `text`.
+ */
+export function messageCard(text: string, color: Parameters<Theme["fg"]>[0], expanded: boolean, expandHint: string, outputPad: number,
+  theme: Pick<Theme, "fg" | "bg" | "bold">): Component {
+  const [header = "", ...rest] = text.split("\n");
+  const body = rest.join("\n").trim();
+  const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
+  box.addChild(new Text(theme.fg(color, theme.bold(header)), 0, 0));
+  if (!body) return box;
+  const markdown = new Markdown(body, 0, 0, getMarkdownTheme(), { color: (line) => theme.fg("customMessageText", line) });
+  box.addChild(new Spacer(1));
+  box.addChild({
+    render(width: number): string[] {
+      const lines = markdown.render(width);
+      if (expanded || lines.length <= CARD_LINES + 1) return [...lines];
+      return [...lines.slice(0, CARD_LINES), theme.fg("dim", truncateToWidth(`… ${lines.length - CARD_LINES} more lines · ${expandHint}`, Math.max(1, width)))];
+    },
+    invalidate(): void { markdown.invalidate(); },
+  });
+  return box;
 }
