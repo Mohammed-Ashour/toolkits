@@ -14,7 +14,7 @@ import {
   type AgentSession, type ExtensionAPI, type ExtensionToolContext, type Skill,
 } from "@earendil-works/pi-coding-agent";
 import { readGithubData, readPrFile, type PrSnapshot } from "./github.ts";
-import type { ContextLevel, Perspective } from "./perspectives.ts";
+import type { ContextLevel } from "./context.ts";
 import { activityFor, addLog, addUsage, contentText, describeArgs, ICON, progressText, type AgentOptions, type Job, type ThinkingLevel } from "./text.ts";
 
 type Settings = ReturnType<ExtensionAPI["getSettings"]>;
@@ -30,7 +30,6 @@ export interface ChildResources extends AgentOptions {
   context?: ContextLevel;
   /** The main session's recent conversation, only with context `conversation`. */
   conversation?: string;
-  perspective?: Perspective;
   onQuestion?: (question: string) => void;
   parent?: ExtensionToolContext;
   settings?: Settings;
@@ -102,12 +101,11 @@ export function createReadMemo(cwd: string): (input: Record<string, unknown>, co
 }
 
 
-/** Names and purposes describe roles; options define capabilities; the perspective is how to look. */
+/** Names and purposes describe roles; options define capabilities. */
 function childInstructions(job: Job, options: AgentOptions, resources: ChildResources): string {
   const context = resources.context ?? "project";
   return [
     `You are a background mini-agent named ${job.name}. Purpose: ${job.instructions}`,
-    resources.perspective ? `Your perspective: ${resources.perspective.instructions} Keep to it; other agents cover other angles.` : "",
     context === "none" ? "You start with no background from the main session or project notes. Form your own view from the code and the task." : "",
     resources.skills?.length ? "Skills are listed for this task. Read a SKILL.md only when it directly applies, and follow its workflow when you do." : "",
     options.readOnly === false

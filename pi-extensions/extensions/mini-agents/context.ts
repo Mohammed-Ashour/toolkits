@@ -1,6 +1,6 @@
 /**
- * Perspectives and context levels: how a mini-agent looks at its task and how much of the main
- * session it starts with. Pure functions, no Pi imports.
+ * Context levels and skill selection: how much of the main session a mini-agent starts with.
+ * Pure functions, no Pi imports.
  */
 
 /**
@@ -11,39 +11,6 @@
  */
 export type ContextLevel = "none" | "project" | "conversation";
 export const CONTEXT_LEVELS: readonly ContextLevel[] = ["none", "project", "conversation"];
-
-/** Longest perspective accepted. */
-export const MAX_PERSPECTIVE = 600;
-/** Longest label shown in the widget and notices. */
-const LABEL_WIDTH = 16;
-
-export interface Perspective {
-  /** Short label for the widget and notices: the perspective's first words. */
-  label: string;
-  instructions: string;
-}
-
-/** The first words of the perspective, cut at a word break to fit the label width. */
-export function perspectiveLabel(text: string): string {
-  const words = text.replace(/\s+/g, " ").trim().split(" ");
-  let label = words[0]!.slice(0, LABEL_WIDTH);
-  for (const word of words.slice(1)) {
-    if (label.length + 1 + word.length > LABEL_WIDTH) break;
-    label += ` ${word}`;
-  }
-  return label;
-}
-
-/**
- * The viewpoint the caller describes, in their own words. Empty means none. Throws for text over
- * MAX_PERSPECTIVE characters, so a misplaced task description fails the start instead of hiding there.
- */
-export function resolvePerspective(value: string | undefined): Perspective | undefined {
-  const text = value?.trim();
-  if (!text) return undefined;
-  if (text.length > MAX_PERSPECTIVE) throw new Error(`A perspective is at most ${MAX_PERSPECTIVE} characters; put the task in purpose.`);
-  return { label: perspectiveLabel(text), instructions: text };
-}
 
 /** The context level from a call or flag. Undefined means `project`. Throws for anything else. */
 export function parseContext(value: unknown): ContextLevel {

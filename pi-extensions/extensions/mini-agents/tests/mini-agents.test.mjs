@@ -1233,11 +1233,7 @@ test("progress redraws only when the widget would change, and activity updates a
 const skill = (name) => ({ name, description: `The ${name} workflow`, filePath: `/skills/${name}/SKILL.md`, baseDir: `/skills/${name}`,
   sourceInfo: { source: "user", path: `/skills/${name}/SKILL.md` }, disableModelInvocation: false });
 
-test("perspectives, context levels and skill selection validate their input", () => {
-  assert.deepEqual(extension.resolvePerspective("  a release manager weighing risk  "), { label: "a release", instructions: "a release manager weighing risk" });
-  assert.equal(extension.perspectiveLabel("supercalifragilisticexpialidocious reviewer"), "supercalifragili");
-  assert.equal(extension.resolvePerspective(""), undefined);
-  assert.throws(() => extension.resolvePerspective("x".repeat(601)), /at most 600/);
+test("context levels and skill selection validate their input", () => {
   assert.equal(extension.parseContext(undefined), "project");
   assert.equal(extension.parseContext("none"), "none");
   assert.throws(() => extension.parseContext(true), /context must be one of none, project, conversation/);
@@ -1248,12 +1244,12 @@ test("perspectives, context levels and skill selection validate their input", ()
   assert.throws(() => extension.selectSkills(available, ["nope"]), /Unknown skill: nope/);
 });
 
-test("the start command reads quoted perspectives, context and skills", () => {
-  assert.deepEqual(extension.parseStartCommand('--perspective "a skeptical SRE" --context none --skills review,html --web audit: check retries'), {
-    name: "audit", purpose: "check retries", pr: false, web: true, perspective: "a skeptical SRE", context: "none", skills: ["review", "html"],
+test("the start command reads context and skills", () => {
+  assert.deepEqual(extension.parseStartCommand('--context none --skills "review, html" --web audit: check retries'), {
+    name: "audit", purpose: "check retries", pr: false, web: true, context: "none", skills: ["review", "html"],
   });
   assert.deepEqual(extension.parseStartCommand("--write fix: the parser"), { name: "fix", purpose: "the parser", pr: false, readOnly: false });
-  assert.throws(() => extension.parseStartCommand("--perspective"), /needs a value/);
+  assert.throws(() => extension.parseStartCommand("--context"), /needs a value/);
   assert.throws(() => extension.parseStartCommand("no separator"), /name>: <purpose>/);
 });
 
@@ -1267,28 +1263,26 @@ test("provider failures are told apart from task failures by their text", () => 
   }
 });
 
-test("a perspective, context none and named skills shape what the child sees", async () => {
+test("context none and named skills shape what the child sees", async () => {
   const service = await modelServer();
   const h = commandHarness(service);
   try {
     writeFileSync(join(h.context.cwd, "AGENTS.md"), "PROJECT-RULE-MARKER\n");
     h.events.get("before_agent_start")({ systemPromptOptions: { skills: [skill("review"), skill("html")] } });
     await manage(h, { action: "start", agents: [
-      { name: "fresh", purpose: "Look at retries", perspective: "an attacker probing the API", context: "none" },
-      { name: "project", purpose: "Look at retries", perspective: "an on-call engineer at 3am", skills: ["html"] },
+      { name: "fresh", purpose: "Look at retries", context: "none" },
+      { name: "project", purpose: "Look at retries", skills: ["html"] },
     ] });
     await waitFor(() => h.reports.length === 2);
     const system = (name) => JSON.stringify(service.requests.find((request) => JSON.stringify(request).includes(`named ${name}`)).messages[0]);
-    assert.match(system("fresh"), /Your perspective: an attacker probing the API/);
     assert.match(system("fresh"), /no background from the main session/);
     assert.doesNotMatch(system("fresh"), /PROJECT-RULE-MARKER/);
     assert.doesNotMatch(system("fresh"), /The review workflow/);
-    assert.match(system("project"), /Your perspective: an on-call engineer at 3am/);
     assert.match(system("project"), /PROJECT-RULE-MARKER/);
     assert.match(system("project"), /The html workflow/);
     assert.doesNotMatch(system("project"), /The review workflow/);
     const listed = await manage(h, { action: "list" });
-    assert.deepEqual(listed.map((run) => [run.perspective, run.context]), [["an attacker", "none"], ["an on-call", "project"]]);
+    assert.deepEqual(listed.map((run) => run.context), ["none", "project"]);
     await assert.rejects(manage(h, { action: "start", name: "x", purpose: "y", skills: ["missing"] }), /Unknown skill: missing/);
     await assert.rejects(manage(h, { action: "start", name: "x", purpose: "y", context: "everything" }), /context must be one of/);
   } finally { await h.close(); }

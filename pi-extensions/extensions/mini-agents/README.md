@@ -8,8 +8,8 @@ Install this extension, then `/reload` or restart Pi.
 
 ```text
 /mini-agents review: skipper review the current uncommitted changes
-/mini-agents --perspective "assume the retry logic is wrong and prove it" --context none retries: check the retry logic
-/mini-agents --perspective "an on-call engineer at 3am" --skills review ops: review the alerting changes
+/mini-agents --context none retries: check whether the retry logic is safe
+/mini-agents --skills review ops: review the alerting changes
 /mini-agents --pr review: deep review https://github.com/owner/project/pull/368
 /mini-agents --web sources: compare pytest fixture scopes, cite primary sources
 /mini-agents --write --context conversation parser: add the parser tests we discussed
@@ -21,20 +21,18 @@ Install this extension, then `/reload` or restart Pi.
 /mini-agents config
 ```
 
-Give each agent a name and purpose, separated by a colon. For independent views, start several agents on the same question with different perspectives, and ask the main model to compare what they find.
+Give each agent a name and purpose, separated by a colon. For an independent view, start an agent with `--context none`, so it sees only the code and its task.
 
 Options:
 - Read-only by default, with file reads, Git diffs, GitHub evidence and `ask_user`.
-- `--perspective "viewpoint"`, `--context none|project|conversation` and `--skills a,b`: see Perspectives and context.
+- `--context none|project|conversation` and `--skills a,b`: see Context and skills.
 - `--write` adds the parent's callable tools through its live permission checks. Manual starts ask for confirmation.
 - `--web` loads installed `pi-web-access` tools.
 - `--pr` saves and verifies a committed PR snapshot, then adds pinned head/base file reads. Include a PR URL, PR number, or "current PR" in the purpose. Without this option, no automatic PR snapshot is fetched.
 
 A child that reads the same file range again while the file is unchanged gets a one-line pointer to its earlier result instead of a second copy (a cut-off read's pointer names the offset to continue from), so long reviews don't refill their context with files they already have.
 
-## Perspectives and context
-
-A **perspective** is the viewpoint an agent takes, in your own words (up to 600 characters), such as "an attacker probing the API" or "someone new to this codebase". The purpose still says what to do. The widget and notices label the agent with the perspective's first words.
+## Context and skills
 
 **Context** sets what an agent starts with besides its task and the launch checkout:
 
@@ -52,7 +50,7 @@ Above the editor, each live agent, and each agent waiting on a question, gets on
 ◐ #2 parser [review] · gpt-6.2-sol · high · 1m12s · ↓38K · $0.21 · reading parser.ts
 ```
 
-The glyph shows state: a spinner while running, `✓` done, `✗` failed, `■` cancelled, `?` waiting for a reply, `‖` interrupted by a restart. `[an attacker]` shows the first words of the perspective, when one was given. Colors come from the theme: the model takes its tier color, and the thinking level uses the theme's thinking colors. `↓38K` is the agent's cumulative output tokens across completed responses; input and cache tokens are not counted. Cost comes from the provider's reported cost, and it is hidden when unknown or zero. An agent retried on a stronger model shows `↻` before that model (see Model selection). Lines are cut to the terminal width, and the activity shortens first. The widget never takes more than a third of the terminal height (at least one line). When agents don't fit, the last line reads `+k more · ctrl+\`.
+The glyph shows state: a spinner while running, `✓` done, `✗` failed, `■` cancelled, `?` waiting for a reply, `‖` interrupted by a restart. Colors come from the theme: the model takes its tier color, and the thinking level uses the theme's thinking colors. `↓38K` is the agent's cumulative output tokens across completed responses; input and cache tokens are not counted. Cost comes from the provider's reported cost, and it is hidden when unknown or zero. An agent retried on a stronger model shows `↻` before that model (see Model selection). Lines are cut to the terminal width, and the activity shortens first. The widget never takes more than a third of the terminal height (at least one line). When agents don't fit, the last line reads `+k more · ctrl+\`.
 
 - `/mini-agents` with no arguments always opens the dashboard, even with no agents yet. `Ctrl+\` opens it from anywhere. Its header totals active agents, output tokens and cost. Live agents come first, and a finished agent shows its stated `confidence high|medium|low`. `↑`/`↓` select, `Enter` opens the full log, `m` sends a message, `r` replies to a pending question, `s` stops the selected agent, `x` stops all active agents after confirmation, and `Esc` or `q` closes it. The footer lists only the keys that apply to the selected agent. `r` appears only when it has a question, and `s` only while it is running or waiting. Pressing a key that does not apply shows a short notice. `m` on an agent that cannot take messages shows the reason at once without opening the input. Actions return to the dashboard on the same agent. Start agents with `/mini-agents name: purpose`.
 - `/mini-agents peek [id]` shows the last eight log lines in a live panel. Without an ID, pick an agent. Completed agents can still be inspected.
@@ -74,7 +72,7 @@ One model-only tool, `mini_agents`, supports:
 
 ```json
 {"action":"start","name":"coverage","purpose":"Check parser scenario coverage","context":"conversation"}
-{"action":"start","agents":[{"name":"auth","purpose":"Review the token refresh path","perspective":"assume the refresh logic is wrong","context":"none"},{"name":"auth-sec","purpose":"Review the token refresh path","perspective":"an attacker probing the API","skills":["security-best-practices"]}]}
+{"action":"start","agents":[{"name":"auth","purpose":"Review the token refresh path","context":"none"},{"name":"auth-sec","purpose":"Review the token refresh path","skills":["security-best-practices"]}]}
 {"action":"start","agents":[{"name":"docs","purpose":"Check README claims"},{"name":"tests","purpose":"List test gaps"}]}
 {"action":"wait","ids":[1,2],"timeoutSeconds":300}
 {"action":"wait","ids":[1,2],"until":"any"}
@@ -86,7 +84,7 @@ One model-only tool, `mini_agents`, supports:
 {"action":"stop","id":1}
 ```
 
-Start returns IDs immediately. `agents` starts up to six at once; every entry is validated before any starts, and at most one may be writable. Optional `model` is a `provider/model-id`, and without it the model is chosen as described in Model selection; optional `thinking` (`off` to `max`) sets the agent's thinking level; `web` and `pr` correspond to command flags. `tools` limits parent-proxied tools and requires `readOnly: false`. `perspective`, `context` and `skills` work on each entry. Fixed read-only helpers, web tools when requested, and `ask_user` remain available. Start, list and status include the model, `tier` (when routed), `thinking`, `perspective`, `context`, purpose, state, `tokens` (cumulative output tokens), `cost`, `stats` (turns, model and tool time, input and output tokens), `confidence`, `escalatedFrom` or `fallbackFrom` when retried, a bounded `summary` (status), recent log lines and report path.
+Start returns IDs immediately. `agents` starts up to six at once; every entry is validated before any starts, and at most one may be writable. Optional `model` is a `provider/model-id`, and without it the model is chosen as described in Model selection; optional `thinking` (`off` to `max`) sets the agent's thinking level; `web` and `pr` correspond to command flags. `tools` limits parent-proxied tools and requires `readOnly: false`. `context` and `skills` work on each entry. Fixed read-only helpers, web tools when requested, and `ask_user` remain available. Start, list and status include the model, `tier` (when routed), `thinking`, `context`, purpose, state, `tokens` (cumulative output tokens), `cost`, `stats` (turns, model and tool time, input and output tokens), `confidence`, `escalatedFrom` or `fallbackFrom` when retried, a bounded `summary` (status), recent log lines and report path.
 
 `wait` takes `ids` (default: running agents this model started), `timeoutSeconds` (default 300, max 1800) and `until` (`all`, the default, or `any`). It returns when every listed agent has finished (done, failed or cancelled; with `until: "any"`, when the first listed one has, so the parent can act on early results and wait again for the rest), when one asks a question the wait has not returned before, or at the timeout, and gives each agent's compact result: `id`, `name`, `state`, `model`, `tier`, `tokens`, `cost`, `confidence`, `summary`, `question` when asked, `note` when a retry failed, and `reportPath`. An unknown or pruned ID returns `{id, state: "unknown"}` for that agent and does not fail the call. A bare `wait` with no running agents of this model returns `outcome: "none"` at once. Each question is returned once: a later `wait` on the same question blocks until a reply, completion or timeout. While waiting, the tool streams a one-line progress update when an agent changes state. Use `wait` rather than polling `status`. Esc aborts the parent turn, which cancels the wait; the agents keep running. Side research, reviews and broad searches are good candidates for agents, since the parent only reads their short results.
 

@@ -106,7 +106,7 @@ export function formatCost(cost: number): string {
 export interface AgentView {
   id: number; name: string; state: State; activity: string; question?: string;
   model: string; tier?: Tier; thinking: ThinkingLevel; elapsedMs: number; tokens: number; cost: number;
-  confidence?: Confidence; escalatedFrom?: string; fallbackFrom?: string; perspective?: string;
+  confidence?: Confidence; escalatedFrom?: string; fallbackFrom?: string;
 }
 const CONFIDENCE_COLOR: Record<Confidence, ThemeColor> = { high: "success", medium: "warning", low: "error" };
 
@@ -215,7 +215,7 @@ export function jobLog(job: Job): string[] {
 }
 
 /**
- * One line per agent: `◐ #2 review [an attacker] · gpt-6.2-sol · high · 1m12s · ↓38K · $0.21 · reading parser.ts`.
+ * One line per agent: `◐ #2 review · gpt-6.2-sol · high · 1m12s · ↓38K · $0.21 · reading parser.ts`.
  * Fixed fields come first. An escalated or fallen-back agent shows `↻` before its model. A finished agent
  * shows its stated confidence. The activity takes whatever room is left, and the result never exceeds width.
  */
@@ -225,9 +225,8 @@ export function agentLine(view: AgentView, width: number, paint: Paint): string 
   const glyphColor: ThemeColor = view.question ? "warning" : STATE_COLOR[view.state];
   const sep = paint("dim", " · ");
   const model = view.escalatedFrom || view.fallbackFrom ? `↻ ${view.model}` : view.model;
-  const lens = view.perspective ? paint("muted", ` [${truncateToWidth(view.perspective, 12)}]`) : "";
   const parts = [
-    `${paint(glyphColor, glyph)} ${paint("accent", `#${view.id}`)} ${truncateToWidth(view.name, 24)}${lens}`,
+    `${paint(glyphColor, glyph)} ${paint("accent", `#${view.id}`)} ${truncateToWidth(view.name, 24)}`,
     paint(view.tier ? TIER_COLOR[view.tier] : "muted", model),
     paint(THINKING_COLOR[view.thinking], view.thinking),
     paint("muted", elapsed(view.elapsedMs)),
@@ -263,7 +262,7 @@ export function pruneRuns<T extends { id: number; ended?: number; job: { state: 
 /** The header that leads the completion notice. Plain text, no colors. */
 export function completionLine(view: AgentView): string {
   const glyph = view.state === "done" ? "✓" : view.state === "failed" ? "✗" : "■";
-  const parts = [`${glyph} #${view.id} ${view.name}${view.perspective ? ` [${view.perspective}]` : ""}`, elapsed(view.elapsedMs)];
+  const parts = [`${glyph} #${view.id} ${view.name}`, elapsed(view.elapsedMs)];
   if (view.tokens > 0) parts.push(tokenLabel(view.tokens));
   const cost = formatCost(view.cost);
   if (cost) parts.push(cost);

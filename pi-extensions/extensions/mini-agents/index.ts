@@ -19,7 +19,7 @@ import { emptyStats, isProviderFailure, runJob, runLimitMs, START_TOOL, statsLin
 import { createConfig, overlayOptions } from "./config.ts";
 import { readGithubPr } from "./github.ts";
 import { alwaysDenied, classify, keyOf, nextTier, pickModel, THINKING_LEVELS, type ModelInfo, type Tier } from "./models.ts";
-import { parseContext, resolvePerspective, selectSkills, type ContextLevel, type Perspective } from "./perspectives.ts";
+import { parseContext, selectSkills, type ContextLevel } from "./context.ts";
 import { configOptions } from "./routing.ts";
 import { readDefaults, readSettings } from "./settings.ts";
 import { loadRecords, saveRecord } from "./store.ts";
@@ -31,7 +31,7 @@ import {
 import { createDashboard, createPeekView, type DashboardAction } from "./ui.ts";
 
 export * from "./child.ts";
-export * from "./perspectives.ts";
+export * from "./context.ts";
 export * from "./settings.ts";
 export * from "./store.ts";
 export * from "./text.ts";
@@ -51,7 +51,6 @@ interface Run {
   escalatedFrom?: string;
   /** Model that could not serve the run when it moved to another one. At most one fallback. */
   fallbackFrom?: string;
-  perspective?: Perspective;
   contextLevel: ContextLevel;
   /** True once the run's final state is recorded, after any retry. Waiters use this, not the state. */
   settled: boolean;
@@ -98,18 +97,18 @@ function agentView(run: Run, now: number): AgentView {
     activity: progressText(run.job.activity), question: run.job.question ? progressText(run.job.question.text) : undefined,
     model: run.model.id, tier: run.tier, thinking: run.thinking,
     elapsedMs: (run.ended ?? now) - run.started, tokens: run.job.tokens, cost: run.job.cost,
-    confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom, perspective: run.perspective?.label,
+    confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom,
   };
 }
 
 /** What `/mini-agents [flags] <name>: <purpose>` asks for. */
 export interface StartCommand {
   name: string; purpose: string; readOnly?: false; web?: true; pr: boolean;
-  perspective?: string; context?: string; skills?: string[];
+  context?: string; skills?: string[];
 }
 /**
- * Parses a start command. `--perspective`, `--context` and `--skills` take the next word, or a
- * double-quoted phrase; `--write`, `--web` and `--pr` stand alone. Everything else is `name: purpose`.
+ * Parses a start command. `--context` and `--skills` take the next word, or a double-quoted
+ * phrase; `--write`, `--web` and `--pr` stand alone. Everything else is `name: purpose`.
  */
 export function parseStartCommand(args: string): StartCommand {
   const words = [...args.trim().matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]!);
@@ -118,7 +117,7 @@ export function parseStartCommand(args: string): StartCommand {
   const rest: string[] = [];
   for (let index = 0; index < words.length; index++) {
     const word = words[index]!;
-    if (["--perspective", "--context", "--skills"].includes(word)) {
+    if (["--context", "--skills"].includes(word)) {
       const value = words[++index];
       if (!value) throw new Error(`${word} needs a value.`);
       valued[word] = value;
@@ -131,7 +130,6 @@ export function parseStartCommand(args: string): StartCommand {
   return {
     name: request.slice(0, separator).trim(), purpose: request.slice(separator + 1).trim(), pr: flags.has("--pr"),
     ...(flags.has("--write") ? { readOnly: false as const } : {}), ...(flags.has("--web") ? { web: true as const } : {}),
-    ...(valued["--perspective"] ? { perspective: valued["--perspective"] } : {}),
     ...(valued["--context"] ? { context: valued["--context"] } : {}),
     ...(valued["--skills"] ? { skills: valued["--skills"].split(",").map((name) => name.trim()).filter(Boolean) } : {}),
   };
@@ -168,7 +166,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     try {
       saveRecord(run.directory, {
         id: run.id, parentSession, name: run.job.name, purpose: run.task, cwd: run.cwd, model: run.modelId, tier: run.tier,
-        thinking: run.thinking, pinnedThinking: run.pinnedThinking, perspective: run.perspective, context: run.contextLevel,
+        thinking: run.thinking, pinnedThinking: run.pinnedThinking, context: run.contextLevel,
         skills: (run.resources.skills ?? []).map((skill) => skill.name), options: run.options, state: run.job.state,
         activity: run.job.activity, output: run.job.output, started: run.started, ended: run.ended, tokens: run.job.tokens,
         cost: run.job.cost, confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom,
@@ -196,7 +194,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
 
   const active = (run: Run): boolean => isLive(run.job.state);
   const summary = (run: Run) => ({
-    id: run.id, name: run.job.name, purpose: run.task, state: run.job.state, perspective: run.perspective?.label, context: run.contextLevel,
+    id: run.id, name: run.job.name, purpose: run.task, state: run.job.state, context: run.contextLevel,
     activity: run.job.activity, model: run.modelId, tier: run.tier, thinking: run.thinking, options: run.options, cwd: run.cwd,
     tokens: run.job.tokens, cost: Math.round(run.job.cost * 1e4) / 1e4, stats: statsLine(run.stats),
     confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom, note: noteOf(run),
@@ -208,7 +206,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
   function briefView(run: Run) {
     const note = noteOf(run);
     return {
-      id: run.id, name: run.job.name, state: run.job.state, model: run.modelId, tier: run.tier, perspective: run.perspective?.label,
+      id: run.id, name: run.job.name, state: run.job.state, model: run.modelId, tier: run.tier,
       escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom, tokens: run.job.tokens, cost: Math.round(run.job.cost * 1e4) / 1e4,
       confidence: run.job.confidence, summary: answerOf(run), question: run.job.question?.text,
       activity: active(run) ? progressText(run.job.activity) : undefined, reportPath: run.reportPath,
@@ -460,7 +458,6 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const report = formatReport(`Mini-agent #${run.id} · ${run.job.name} · ${run.modelId}`, run.task, [run.job], [
       `launch directory \`${run.cwd}\``, `report \`${reportPath}\``, `log \`${join(run.directory, "agent.log")}\``,
       `trace \`${join(run.directory, "trace.jsonl")}\``, statsLine(run.stats),
-      ...(run.perspective ? [`perspective ${run.perspective.label}`] : []),
       `context ${run.contextLevel}`,
       ...(run.escalatedFrom ? [`escalated from ${run.escalatedFrom}`] : []),
       ...(run.fallbackFrom ? [`fell back from ${run.fallbackFrom}`] : []),
@@ -531,14 +528,13 @@ export default function miniAgents(pi: ExtensionAPI): void {
     name: string; purpose: string; model?: string; thinking?: unknown;
     /** `none`, `project` or `conversation`. */
     context?: unknown;
-    perspective?: string;
     /** Skill names the child is told about; `*` for all. */
     skills?: string[];
   }
   /** A start that passed every check. Nothing has been registered yet. */
   interface Prepared {
     name: string; purpose: string; cwd: string; model: Model<Api>; tier?: Tier; thinking: ThinkingLevel; pinnedThinking?: ThinkingLevel;
-    options: AgentOptions; context: ContextLevel; conversation?: string; perspective?: Perspective; skills: Skill[];
+    options: AgentOptions; context: ContextLevel; conversation?: string; skills: Skill[];
     parent?: ExtensionToolContext; manual: boolean; ctx: ExtensionContext;
   }
   /** Each distinct warning shows once per session, once a UI is bound. */
@@ -560,7 +556,6 @@ export default function miniAgents(pi: ExtensionAPI): void {
     if (!name || !purpose) throw new Error("An agent needs a name and purpose.");
     const readOnly = params.readOnly ?? true;
     const context = parseContext(params.context);
-    const perspective = resolvePerspective(params.perspective);
     const chosenSkills = selectSkills(skills, params.skills);
     if (!readOnly) {
       ensureWriterAvailable();
@@ -603,7 +598,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     return {
       name, purpose, cwd: ctx.cwd, model, tier: routed?.tier, thinking: pinnedThinking || routed?.thinking || cappedThinking, pinnedThinking,
       options: { readOnly, web: !!params.web, pr: !!params.pr, tools: params.tools },
-      context, conversation, perspective, skills: chosenSkills, parent, manual, ctx,
+      context, conversation, skills: chosenSkills, parent, manual, ctx,
     };
   }
   /** The thinking level routing would give this purpose, or undefined with routing off. */
@@ -638,11 +633,11 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const run: Run = {
       id: nextId++, task: purpose, cwd, job: makeJob(name, purpose), model: plan.model, modelId: keyOf(plan.model),
       tier: plan.tier, thinking: plan.thinking, pinnedThinking: plan.pinnedThinking, fromModel, settled: false, awaiters: 0, messages: 0,
-      perspective: plan.perspective, contextLevel: plan.context, options: plan.options, resources: {},
+      contextLevel: plan.context, options: plan.options, resources: {},
       context: ctx, directory, stats: emptyStats(), started: Date.now(), controller: new AbortController(),
     };
     run.resources = resourcesFor(run, { parent, skills: plan.skills, context: plan.context, conversation: plan.conversation,
-      perspective: plan.perspective, thinkingLevel: plan.thinking });
+      thinkingLevel: plan.thinking });
     // Reserve the writer slot before any asynchronous preparation.
     runs.set(run.id, run);
     bindUI(ctx);
@@ -683,14 +678,14 @@ export default function miniAgents(pi: ExtensionAPI): void {
         tokens: record.tokens, cost: record.cost, confidence: record.confidence, inputTokens: record.stats.inputTokens, turns: record.stats.turns };
       const run: Run = {
         id: record.id, task: record.purpose, cwd: record.cwd, job, model, modelId: record.model, tier: record.tier, thinking: record.thinking,
-        pinnedThinking: record.pinnedThinking, fromModel: false, settled: true, awaiters: 0, messages: 0, perspective: record.perspective,
+        pinnedThinking: record.pinnedThinking, fromModel: false, settled: true, awaiters: 0, messages: 0,
         contextLevel: record.context, options: record.options, resources: {}, directory, reportPath: record.reportPath,
         started: record.started, ended: record.ended ?? record.started, stats: record.stats, controller: new AbortController(),
         escalatedFrom: record.escalatedFrom, fallbackFrom: record.fallbackFrom,
       };
       const missingSkills = record.skills.filter((name) => !skills.some((skill) => skill.name === name));
       run.resources = resourcesFor(run, { skills: skills.filter((skill) => record.skills.includes(skill.name)), context: record.context,
-        perspective: record.perspective, thinkingLevel: record.thinking, sessionFile: record.sessionFile });
+        thinkingLevel: record.thinking, sessionFile: record.sessionFile });
       if (missingSkills.length) addLog(job, `skills no longer available: ${missingSkills.join(", ")}`);
       runs.set(run.id, run);
       nextId = Math.max(nextId, run.id + 1);
@@ -834,14 +829,13 @@ export default function miniAgents(pi: ExtensionAPI): void {
   }
 
   const thinkingSchema = Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, { description: "start: thinking level; default is the routed tier's level, else the parent's" }));
-  const lensFields = {
-    perspective: Type.Optional(Type.String({ minLength: 1, description: "start: the viewpoint the agent takes, in a sentence, e.g. an attacker probing the API, or someone new to the codebase" })),
+  const contextFields = {
     context: Type.Optional(StringEnum(["none", "project", "conversation"] as const, { description: "start: what it starts with besides the task: none, project (default; AGENTS.md and named skills) or conversation (plus your recent conversation)" })),
     skills: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "start: skill names the agent may use, or [\"*\"] for all. Default none." })),
   };
   pi.registerTool({
     name: START_TOOL, label: "Mini-agents", exposure: "model-only",
-    description: `Background mini-agents for side research, reviews and broad searches, which keeps your own context small. Give agents different perspectives (a viewpoint in a sentence) for independent views; with context none they start with nothing from this session. To run several at once, start them in one call with agents:[{name,purpose}, ...] (max 6), then call wait with their ids instead of polling status. wait returns each agent's state, confidence and a short answer once all are finished (with until:"any", as soon as one is, so you can act on early results and wait again for the rest), one asks a question (once per question), or timeoutSeconds (default 300, max 1800) passes; the full reports are in the paths it returns. An unknown ID is reported as state unknown. A wait with no running agents of yours returns outcome none. start also accepts a single name and purpose, with optional readOnly (default true), web, pr, tools, model, thinking, perspective, context and skills. A failed model is retried once on another provider when the error says the model or provider cannot serve it. list, status, message and stop manage agents; runs are saved, so after a restart list shows them and a message resumes an interrupted one. A pending question needs a message reply with its agent ID. At most one writable agent runs at a time. Only use token when supplied by /mini-agents for manual startup.`,
+    description: `Background mini-agents for side research, reviews and broad searches, which keeps your own context small. With context none an agent starts with nothing from this session, for an independent view. To run several at once, start them in one call with agents:[{name,purpose}, ...] (max 6), then call wait with their ids instead of polling status. wait returns each agent's state, confidence and a short answer once all are finished (with until:"any", as soon as one is, so you can act on early results and wait again for the rest), one asks a question (once per question), or timeoutSeconds (default 300, max 1800) passes; the full reports are in the paths it returns. An unknown ID is reported as state unknown. A wait with no running agents of yours returns outcome none. start also accepts a single name and purpose, with optional readOnly (default true), web, pr, tools, model, thinking, context and skills. A failed model is retried once on another provider when the error says the model or provider cannot serve it. list, status, message and stop manage agents; runs are saved, so after a restart list shows them and a message resumes an interrupted one. A pending question needs a message reply with its agent ID. At most one writable agent runs at a time. Only use token when supplied by /mini-agents for manual startup.`,
     parameters: Type.Object({
       action: StringEnum(["start", "wait", "list", "status", "message", "stop"] as const),
       id: Type.Optional(Type.Integer({ minimum: 1 })),
@@ -852,14 +846,14 @@ export default function miniAgents(pi: ExtensionAPI): void {
         name: Type.String({ minLength: 1, maxLength: 80 }), purpose: Type.String({ minLength: 1 }),
         readOnly: Type.Optional(Type.Boolean()), web: Type.Optional(Type.Boolean()), pr: Type.Optional(Type.Boolean()),
         tools: Type.Optional(Type.Array(Type.String())), model: Type.Optional(Type.String()), thinking: thinkingSchema,
-        ...lensFields,
+        ...contextFields,
       }), { minItems: 1, maxItems: MAX_BATCH, description: "start: several agents at once, all validated before any starts" })),
       name: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
       purpose: Type.Optional(Type.String({ minLength: 1 })),
       message: Type.Optional(Type.String({ minLength: 1 })),
       readOnly: Type.Optional(Type.Boolean()), web: Type.Optional(Type.Boolean()), pr: Type.Optional(Type.Boolean()),
       tools: Type.Optional(Type.Array(Type.String())), model: Type.Optional(Type.String()), thinking: thinkingSchema,
-      ...lensFields,
+      ...contextFields,
       token: Type.Optional(Type.String()),
     }),
     async execute(_id, params, signal, onUpdate, ctx) {
@@ -949,7 +943,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
 
   const help = [
     "/mini-agents                 dashboard of all agents (also Ctrl+\\): ↑↓ select · Enter log · m message · r reply · s stop · x stop active",
-    "/mini-agents [--perspective \"viewpoint\"] [--context none|project|conversation] [--skills a,b] [--write] [--web] [--pr] <name>: <purpose>",
+    "/mini-agents [--context none|project|conversation] [--skills a,b] [--write] [--web] [--pr] <name>: <purpose>",
     "/mini-agents list | help",
     "/mini-agents config          settings panel: model, routing, budget, free models, thinking, blocked models (each change saved at once)",
     "/mini-agents config model <provider/id|auto> | routing on|off | budget <frugal|balanced|max> | free on|off",
@@ -985,7 +979,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
         return items.length ? items : null;
       }
       if (/\s/.test(prefix)) return null;
-      const items = ["list", "config", "peek", "message", "reply", "stop", "help", "--perspective", "--context", "--skills", "--write", "--web", "--pr"]
+      const items = ["list", "config", "peek", "message", "reply", "stop", "help", "--context", "--skills", "--write", "--web", "--pr"]
         .filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value }));
       return items.length ? items : null;
     },

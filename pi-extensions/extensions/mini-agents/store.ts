@@ -5,7 +5,7 @@
 import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentOptions, Confidence, State, ThinkingLevel } from "./text.ts";
-import type { ContextLevel, Perspective } from "./perspectives.ts";
+import type { ContextLevel } from "./context.ts";
 import type { RunStats } from "./child.ts";
 import type { Tier } from "./models.ts";
 
@@ -24,7 +24,6 @@ export interface RunRecord {
   tier?: Tier;
   thinking: ThinkingLevel;
   pinnedThinking?: ThinkingLevel;
-  perspective?: Perspective;
   context: ContextLevel;
   skills: string[];
   options: AgentOptions;
