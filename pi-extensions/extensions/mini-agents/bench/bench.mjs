@@ -141,7 +141,7 @@ extension.default({
   registerTool: (tool) => tools.set(tool.name, tool), getActiveTools: () => [...tools.keys()],
   getSettings: () => ({ retry: { enabled: false }, compaction: { enabled: false } }),
   sendUserMessage: () => {}, on: (name, handler) => handlers.set(name, handler),
-  registerCommand: () => {}, registerShortcut: () => {}, sendMessage: (message) => reports.push({ ...message, at: performance.now() }),
+  registerCommand: () => {}, registerShortcut: () => {}, registerMessageRenderer: () => {}, sendMessage: (message) => reports.push({ ...message, at: performance.now() }),
 });
 handlers.get("before_agent_start")?.({ systemPromptOptions: { skills } });
 const theme = { fg: (_color, text) => text };

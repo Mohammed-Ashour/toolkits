@@ -162,6 +162,7 @@ function commandHarness(service, options = {}) {
   process.env.PI_CODING_AGENT_DIR = agentDir;
   const commands = new Map();
   const shortcuts = new Map();
+  const renderers = new Map();
   const overlayKeys = [];
   const inputs = [];
   const inputAnswer = options.inputAnswer ?? "Follow-up from dashboard";
@@ -222,6 +223,7 @@ function commandHarness(service, options = {}) {
     },
     on: (name, handler) => events.set(name, handler), registerCommand: (name, command) => commands.set(name, command),
     registerShortcut: (key, shortcut) => shortcuts.set(key, shortcut),
+    registerMessageRenderer: (type, renderer) => renderers.set(type, renderer),
     sendMessage: (message, options) => { (message.customType === "mini-agents-question" ? questions : reports).push(message); assert.equal(options.triggerTurn, false); },
   });
   const context = {
@@ -256,7 +258,7 @@ function commandHarness(service, options = {}) {
       },
     },
   };
-  return { commands, shortcuts, overlayKeys, inputs, events, context, reports, questions, notifications, widgets, agentDir,
+  return { commands, shortcuts, renderers, overlayKeys, inputs, events, context, reports, questions, notifications, widgets, agentDir,
     registeredTools, startupMessages, parentCalls,
     get parent() { return parent; },
     setPermissionMode: (mode) => permissionCommand.handler(mode, context),
@@ -1340,7 +1342,7 @@ function reloadExtension(h) {
   extension.default({
     registerTool: (tool) => tools.set(tool.name, tool), getActiveTools: () => [...tools.keys()],
     getSettings: () => ({ retry: { enabled: false }, compaction: { enabled: false } }), sendUserMessage: () => {},
-    on: (name, handler) => events.set(name, handler), registerCommand: () => {}, registerShortcut: () => {},
+    on: (name, handler) => events.set(name, handler), registerCommand: () => {}, registerShortcut: () => {}, registerMessageRenderer: () => {},
     sendMessage: (message) => reports.push(message),
   });
   events.get("session_start")({ type: "session_start", reason: "reload" }, h.context);
@@ -1370,7 +1372,77 @@ test("runs survive a reload: finished results stay readable and an interrupted r
     const history = JSON.stringify(service.requests.at(-1).messages);
     assert.match(history, /UNIQUE-TASK/, "the resumed conversation keeps the original task");
     assert.match(history, /Carry on where you stopped/);
+    assert.ok(h.notifications.some((item) => /1 mini-agent was interrupted by the restart \(#2\)/.test(item.message)));
     const fresh = await second.call({ action: "start", name: "next", purpose: "Inspect tokens" });
     assert.equal(fresh.id, 3, "IDs continue after restored runs");
   } finally { await second?.close(); await h.close(); }
+});
+
+const plain = { fg: (_color, text) => text, bg: (_color, text) => text, bold: (text) => text };
+const paintPlain = (_color, text) => text;
+const view = (overrides = {}) => ({ id: 4, name: "auth-review", state: "running", activity: "reading session.ts", model: "gpt-6.2-sol",
+  thinking: "high", elapsedMs: 72_000, tokens: 38_000, cost: 0.21, turns: 7, ...overrides });
+
+test("a widget row shows turns, time, tokens and activity, and the model only after a retry moved the run", () => {
+  const line = extension.agentLine(view(), 120, paintPlain);
+  assert.match(line, /#4 auth-review · t7 · 1m12s · ↓38K · reading session\.ts$/);
+  assert.doesNotMatch(line, /gpt-6\.2-sol|high|\$0\.21/);
+  assert.match(extension.agentLine(view({ fallbackFrom: "a/b" }), 120, paintPlain), /· ↻ gpt-6\.2-sol ·/);
+  const done = extension.agentLine(view({ state: "done", confidence: "high" }), 120, paintPlain);
+  assert.match(done, /✓ #4 auth-review · t7 · 1m12s · ↓38K · high$/);
+  assert.match(extension.agentLine(view({ question: "Which file?" }), 120, paintPlain), /^\? #4 .* asks: Which file\?$/);
+  assert.ok(extension.agentLine(view(), 30, paintPlain).replace(/\x1b\[[0-9;]*m/g, "").length <= 30);
+});
+
+test("the widget adds a totals header for two or more agents and folds rows that don't fit", () => {
+  assert.equal(extension.widgetLines([view()], 120, 6, paintPlain).length, 1, "one agent needs no header");
+  const two = extension.widgetLines([view(), view({ id: 5, question: "Ok?", tokens: 2000, cost: 0.1 })], 120, 6, paintPlain);
+  assert.equal(two[0], "mini-agents · 1 running · 1 asking · ↓40K · $0.31 · ctrl+\\ dashboard");
+  assert.equal(two.length, 3);
+  const many = extension.widgetLines(Array.from({ length: 6 }, (_, i) => view({ id: i + 1 })), 120, 4, paintPlain);
+  assert.equal(many.length, 4);
+  assert.match(many.at(-1), /^\+4 more · ctrl\+\\$/);
+});
+
+test("the dashboard shows the selected agent's details beside the list when wide and below it when narrow", () => {
+  const rows = [view(), view({ id: 3, name: "parser-tests", state: "done", confidence: "high" })];
+  const detail = { purpose: "Review the token refresh path", context: "none", skills: ["review"], stats: "7 turns · model 41s · 12 tools 3s · in 120K · out 4.1K", recent: ["reading session.ts"] };
+  const render = (width) => {
+    const dashboard = extension.createDashboard({ rows: () => rows, detail: () => detail, tui: { requestRender: () => {}, terminal: { rows: 40 } }, theme: plain, done: () => {} });
+    const lines = dashboard.render(width);
+    dashboard.dispose();
+    return lines;
+  };
+  const wide = render(130);
+  assert.match(wide[1], /› ◐ #4 auth-review.* │ #4 auth-review · running/);
+  assert.ok(wide.some((line) => / │ context none · skills review$/.test(line)));
+  assert.ok(wide.some((line) => / │ 7 turns · model 41s .* · \$0\.21$/.test(line)));
+  assert.ok(wide.some((line) => / │ ─ latest ─+/.test(line)));
+  assert.ok(wide.every((line) => line.length <= 130));
+  const narrow = render(80);
+  assert.ok(!narrow.some((line) => line.includes(" │ ")));
+  assert.ok(narrow.findIndex((line) => /^─+$/.test(line)) > narrow.findIndex((line) => /#3 parser-tests/.test(line)), "details follow the list");
+  assert.ok(narrow.some((line) => line === "gpt-6.2-sol · high"));
+});
+
+test("result and question cards collapse long answers and keep the text the model reads", async () => {
+  const body = Array.from({ length: 20 }, (_, i) => `Paragraph ${i}.`).join("\n\n");
+  const collapsed = extension.messageCard(`✓ #4 auth-review · 1m40s\n\n${body}`, "success", false, "ctrl+o to expand", 1, plain).render(80);
+  assert.match(collapsed.find((line) => line.trim()), /✓ #4 auth-review · 1m40s/);
+  assert.ok(collapsed.some((line) => /… \d+ more lines · ctrl\+o to expand/.test(line)));
+  assert.ok(!collapsed.some((line) => line.includes("Paragraph 19.")));
+  const expanded = extension.messageCard(`✓ #4 auth-review\n\n${body}`, "success", true, "ctrl+o to expand", 1, plain).render(80);
+  assert.ok(expanded.some((line) => line.includes("Paragraph 19.")));
+  const service = await modelServer();
+  const h = commandHarness(service);
+  try {
+    await manage(h, { action: "start", name: "card", purpose: "Inspect parser" });
+    await waitFor(() => h.reports.length === 1);
+    const options = { expanded: false, outputPad: 1, keyHint: (_id, text) => `ctrl+o ${text}` };
+    const card = h.renderers.get("mini-agents-results")(h.reports[0], options, plain).render(100);
+    assert.ok(card.some((line) => /✓ #1 card/.test(line)));
+    assert.ok(card.some((line) => /No actionable findings/.test(line)));
+    assert.ok(h.renderers.has("mini-agents-question"));
+    assert.ok(!h.notifications.some((item) => /Results are in the conversation|card: done/.test(item.message)), "a finished run gets no duplicate toast");
+  } finally { await h.close(); }
 });

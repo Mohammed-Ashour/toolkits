@@ -46,9 +46,9 @@ export interface Job {
 export const ICON: Record<State, string> = { starting: "○", running: "●", done: "✓", failed: "✗", cancelled: "■", interrupted: "‖" };
 const SPINNER = ["◐", "◓", "◑", "◒"];
 export const isLive = (state: State): boolean => state === "starting" || state === "running";
-const STATE_COLOR: Record<State, ThemeColor> = { starting: "accent", running: "accent", done: "success", failed: "error", cancelled: "muted", interrupted: "warning" };
-const TIER_COLOR: Record<Tier, ThemeColor> = { fast: "success", default: "accent", strong: "warning" };
-const THINKING_COLOR: Record<ThinkingLevel, ThemeColor> = {
+export const STATE_COLOR: Record<State, ThemeColor> = { starting: "accent", running: "accent", done: "success", failed: "error", cancelled: "muted", interrupted: "warning" };
+export const TIER_COLOR: Record<Tier, ThemeColor> = { fast: "success", default: "accent", strong: "warning" };
+export const THINKING_COLOR: Record<ThinkingLevel, ThemeColor> = {
   off: "thinkingOff", minimal: "thinkingMinimal", low: "thinkingLow", medium: "thinkingMedium",
   high: "thinkingHigh", xhigh: "thinkingXhigh", max: "thinkingMax",
 };
@@ -105,10 +105,10 @@ export function formatCost(cost: number): string {
 /** What a run shows, copied out of the live run so rendering stays a pure function. */
 export interface AgentView {
   id: number; name: string; state: State; activity: string; question?: string;
-  model: string; tier?: Tier; thinking: ThinkingLevel; elapsedMs: number; tokens: number; cost: number;
+  model: string; tier?: Tier; thinking: ThinkingLevel; elapsedMs: number; tokens: number; cost: number; turns: number;
   confidence?: Confidence; escalatedFrom?: string; fallbackFrom?: string;
 }
-const CONFIDENCE_COLOR: Record<Confidence, ThemeColor> = { high: "success", medium: "warning", low: "error" };
+export const CONFIDENCE_COLOR: Record<Confidence, ThemeColor> = { high: "success", medium: "warning", low: "error" };
 
 /** Name the activity for a tool call, e.g. `read` on `src/parser.ts` becomes `reading parser.ts`. */
 export function activityFor(tool: string, args: unknown): string {
@@ -215,29 +215,23 @@ export function jobLog(job: Job): string[] {
 }
 
 /**
- * One line per agent: `◐ #2 review · gpt-6.2-sol · high · 1m12s · ↓38K · $0.21 · reading parser.ts`.
- * Fixed fields come first. An escalated or fallen-back agent shows `↻` before its model. A finished agent
- * shows its stated confidence. The activity takes whatever room is left, and the result never exceeds width.
+ * One line per agent: `◐ #2 review · t7 · 1m12s · ↓38K · reading parser.ts`. `t7` counts model
+ * responses. The model shows only after a retry moved the run, as `↻ model`. A finished agent shows its
+ * stated confidence. The activity takes whatever room is left, and the result never exceeds width.
  */
 export function agentLine(view: AgentView, width: number, paint: Paint): string {
-  const glyph = view.question ? "?" : view.state === "starting" || view.state === "running"
-    ? SPINNER[Math.floor(view.elapsedMs / 1000) % SPINNER.length]! : ICON[view.state];
+  const glyph = view.question ? "?" : isLive(view.state) ? SPINNER[Math.floor(view.elapsedMs / 1000) % SPINNER.length]! : ICON[view.state];
   const glyphColor: ThemeColor = view.question ? "warning" : STATE_COLOR[view.state];
   const sep = paint("dim", " · ");
-  const model = view.escalatedFrom || view.fallbackFrom ? `↻ ${view.model}` : view.model;
-  const parts = [
-    `${paint(glyphColor, glyph)} ${paint("accent", `#${view.id}`)} ${truncateToWidth(view.name, 24)}`,
-    paint(view.tier ? TIER_COLOR[view.tier] : "muted", model),
-    paint(THINKING_COLOR[view.thinking], view.thinking),
-    paint("muted", elapsed(view.elapsedMs)),
-  ];
+  const parts = [`${paint(glyphColor, glyph)} ${paint("accent", `#${view.id}`)} ${truncateToWidth(view.name, 24)}`];
+  if (view.escalatedFrom || view.fallbackFrom) parts.push(paint(view.tier ? TIER_COLOR[view.tier] : "muted", `↻ ${view.model}`));
+  if (view.turns > 0) parts.push(paint("muted", `t${view.turns}`));
+  parts.push(paint("muted", elapsed(view.elapsedMs)));
   if (view.tokens > 0) parts.push(paint("muted", tokenLabel(view.tokens)));
-  const cost = formatCost(view.cost);
-  if (cost) parts.push(paint("muted", cost));
-  if (view.confidence) parts.push(paint(CONFIDENCE_COLOR[view.confidence], `confidence ${view.confidence}`));
+  if (view.confidence) parts.push(paint(CONFIDENCE_COLOR[view.confidence], view.confidence));
   let line = parts.join(sep);
   const room = width - visibleWidth(line) - visibleWidth(" · ");
-  const activity = view.question ? `? ${view.question}` : view.activity;
+  const activity = view.question ? `asks: ${view.question}` : isLive(view.state) || view.state === "interrupted" ? view.activity : "";
   if (activity && room > 0) line += sep + paint(view.question ? "warning" : "muted", truncateToWidth(activity, room));
   return truncateToWidth(line, width);
 }
@@ -245,6 +239,25 @@ export function agentLine(view: AgentView, width: number, paint: Paint): string 
 /** Widget height limit: a third of the terminal, at least one line. Six when the terminal size is unknown. */
 export function widgetCap(rows: number | undefined): number {
   return rows ? Math.max(1, Math.floor(rows / 3)) : 6;
+}
+
+/**
+ * The widget above the editor: a totals header when two or more agents are live, then one line per
+ * live agent. Never taller than `cap`; rows that don't fit become a `+k more` line.
+ */
+export function widgetLines(live: AgentView[], width: number, cap: number, paint: Paint): string[] {
+  const header: string[] = [];
+  if (live.length > 1) {
+    const asking = live.filter((view) => view.question).length;
+    const tokens = live.reduce((sum, view) => sum + view.tokens, 0);
+    const cost = formatCost(live.reduce((sum, view) => sum + view.cost, 0));
+    const totals = [`${live.length - asking} running`, ...(asking ? [`${asking} asking`] : []), ...(tokens ? [tokenLabel(tokens)] : []), ...(cost ? [cost] : [])];
+    header.push(`${paint("accent", "mini-agents")} ${paint("muted", `· ${totals.join(" · ")} · ctrl+\\ dashboard`)}`);
+  }
+  const rows = live.map((view) => agentLine(view, width, paint));
+  const room = Math.max(1, cap - header.length);
+  const shown = rows.length <= room ? rows : [...rows.slice(0, room - 1), paint("muted", `+${rows.length - room + 1} more · ctrl+\\`)];
+  return [...header, ...shown].slice(0, Math.max(1, cap)).map((line) => truncateToWidth(line, width));
 }
 
 /** Keep the newest `limit` finished runs and drop the rest. Live runs and runs with a pending question are never dropped. */

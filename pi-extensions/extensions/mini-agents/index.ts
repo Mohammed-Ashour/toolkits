@@ -24,11 +24,11 @@ import { configOptions } from "./routing.ts";
 import { readDefaults, readSettings } from "./settings.ts";
 import { loadRecords, saveRecord } from "./store.ts";
 import {
-  addLog, agentLine, boundedSummary, completionLine, conversationText, formatReport, ICON, isLive, jobLog, makeJob, NO_OUTPUT,
-  parseConfidence, progressText, pruneRuns, widgetCap,
-  type AgentOptions, type AgentView, type Job, type Paint, type ThinkingLevel,
+  addLog, boundedSummary, completionLine, contentText, conversationText, formatReport, ICON, isLive, jobLog, makeJob, NO_OUTPUT,
+  parseConfidence, progressText, pruneRuns, widgetCap, widgetLines,
+  type AgentOptions, type AgentView, type Job, type ThinkingLevel,
 } from "./text.ts";
-import { createDashboard, createPeekView, type DashboardAction } from "./ui.ts";
+import { createDashboard, createPeekView, messageCard, type AgentDetail, type DashboardAction } from "./ui.ts";
 
 export * from "./child.ts";
 export * from "./context.ts";
@@ -96,7 +96,7 @@ function agentView(run: Run, now: number): AgentView {
     id: run.id, name: truncateToWidth(progressText(run.job.name), 80), state: run.job.state,
     activity: progressText(run.job.activity), question: run.job.question ? progressText(run.job.question.text) : undefined,
     model: run.model.id, tier: run.tier, thinking: run.thinking,
-    elapsedMs: (run.ended ?? now) - run.started, tokens: run.job.tokens, cost: run.job.cost,
+    elapsedMs: (run.ended ?? now) - run.started, tokens: run.job.tokens, cost: run.job.cost, turns: run.stats.turns,
     confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom,
   };
 }
@@ -254,13 +254,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     if (widgetKey !== drawnWidget) {
       drawnWidget = widgetKey;
       ctx.ui.setWidget("mini-agents", shown.length ? (tui, theme) => ({
-        render: (width: number) => {
-          const paint: Paint = (color, text) => theme.fg(color, text);
-          const lines = shown.map((view) => agentLine(view, width, paint));
-          const cap = widgetCap(tui.terminal?.rows);
-          if (lines.length <= cap) return lines;
-          return [...lines.slice(0, cap - 1), truncateToWidth(paint("muted", `+${lines.length - cap + 1} more · ctrl+\\`), width)];
-        },
+        render: (width: number) => widgetLines(shown, width, widgetCap(tui.terminal?.rows), (color, text) => theme.fg(color, text)),
         invalidate(): void {},
       }) : undefined);
     }
@@ -297,6 +291,15 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const all = [...runs.values()];
     return [...all.filter(active), ...all.filter((run) => !active(run)).sort((a, b) => b.ended! - a.ended!)]
       .map((run) => agentView(run, now));
+  }
+  /** The dashboard's detail pane for one run. */
+  function dashboardDetail(id: number): AgentDetail | undefined {
+    const run = runs.get(id);
+    if (!run) return undefined;
+    const recent = active(run) ? jobLog(run.job).slice(-6).map(progressText)
+      : run.job.state === "done" ? boundedSummary(run.job.output, run.reportPath, 600).split("\n").filter((line) => line.trim())
+      : [run.job.activity];
+    return { purpose: run.task, context: run.contextLevel, skills: (run.resources.skills ?? []).map((skill) => skill.name), stats: statsLine(run.stats), recent };
   }
   function ensureWriterAvailable(except?: Run): void {
     if ([...runs.values()].some((run) => run !== except && run.options.readOnly === false && active(run))) {
@@ -481,7 +484,8 @@ export default function miniAgents(pi: ExtensionAPI): void {
     })();
     pi.sendMessage({ customType: "mini-agents-results", content, display: true,
       details: { ...summary(run), reportPath } }, { triggerTurn: false });
-    uiContext?.ui.notify(`Mini-agent #${run.id} ${run.job.name}: ${run.job.state}. Results are in the conversation.`, run.job.state === "done" ? "info" : "warning");
+    // The result is already in the chat; only a run that didn't finish also gets a toast.
+    if (run.job.state !== "done") uiContext?.ui.notify(`Mini-agent #${run.id} ${run.job.name}: ${run.job.state}. Details are in the conversation.`, "warning");
     refresh();
   }
   function launch(run: Run, prompt: string): void {
@@ -693,6 +697,10 @@ export default function miniAgents(pi: ExtensionAPI): void {
       if (record.state === "interrupted") persist(run);
     }
     pruneRuns(runs);
+    const interrupted = [...runs.values()].filter((run) => run.job.state === "interrupted");
+    if (interrupted.length) {
+      ctx.ui.notify(`${interrupted.length} mini-agent${interrupted.length > 1 ? "s were" : " was"} interrupted by the restart (${interrupted.map((run) => `#${run.id}`).join(", ")}). Open ctrl+\\ and press m to resume one.`, "info");
+    }
   }
   /** Command and dashboard starts: one checked launch. */
   function start(params: StartOptions, ctx: ExtensionContext, parent?: ExtensionToolContext, manual = false): Run {
@@ -752,6 +760,15 @@ export default function miniAgents(pi: ExtensionAPI): void {
     else launch(run, text);
     refresh();
   }
+
+  // Results and questions render as cards; their text, which the model reads, is unchanged.
+  pi.registerMessageRenderer<{ state?: string }>("mini-agents-results", (message, options, theme) => {
+    const state = message.details?.state;
+    const color = state === "done" ? "success" : state === "cancelled" ? "muted" : "error";
+    return messageCard(contentText(message.content), color, options.expanded, options.keyHint("app.tools.expand", "to expand"), options.outputPad, theme);
+  });
+  pi.registerMessageRenderer("mini-agents-question", (message, options, theme) =>
+    messageCard(contentText(message.content), "warning", options.expanded, options.keyHint("app.tools.expand", "to expand"), options.outputPad, theme));
 
   pi.on("before_agent_start", (event) => { skills = event.systemPromptOptions.skills || []; });
   pi.on("session_start", (_event, ctx) => {
@@ -916,7 +933,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     let current = selected;
     for (;;) {
       const action = await ctx.ui.custom<DashboardAction | undefined>((tui, theme, _keys, done) => createDashboard({
-        tui, theme, selected: current, rows: dashboardRows, done,
+        tui, theme, selected: current, rows: dashboardRows, detail: dashboardDetail, done,
       }), overlayOptions);
       if (!action) return;
       try {
