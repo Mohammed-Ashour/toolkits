@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { getEventListeners } from "node:events";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
@@ -1591,4 +1591,33 @@ test("after a failed retry, the saved run and a follow-up keep the first answer'
     assert.match(history, /UNIQUE-FIRST/);
     assert.match(history, /No actionable findings/);
   } finally { await h.close(); }
+});
+
+test("old finished run folders are pruned; live, interrupted, worktree and recent runs are kept", () => {
+  const root = fixture();
+  const day = 86_400_000;
+  const now = Date.now();
+  const make = (name, record) => {
+    const directory = join(root, name);
+    mkdirSync(directory);
+    if (record) writeFileSync(join(directory, "run.json"), JSON.stringify(record));
+    return directory;
+  };
+  make("old-done", { state: "done", started: now - 40 * day, ended: now - 40 * day });
+  make("old-failed", { state: "failed", started: now - 40 * day });
+  make("recent-done", { state: "done", started: now - 2 * day, ended: now - 2 * day });
+  make("old-interrupted", { state: "interrupted", started: now - 40 * day });
+  make("old-running", { state: "running", started: now - 40 * day });
+  make("old-worktree", { state: "done", ended: now - 40 * day, worktree: { path: "/x" } });
+  const legacy = make("legacy-no-record");
+  utimesSync(legacy, new Date(now - 40 * day), new Date(now - 40 * day));
+  mkdirSync(join(root, ".owners"));
+  assert.equal(extension.pruneRunFolders(root, 30, now), 3, "old-done, old-failed and the legacy folder (aged by mtime)");
+  assert.deepEqual(readdirSync(root).sort(), [".owners", "old-interrupted", "old-running", "old-worktree", "recent-done"]);
+  assert.equal(extension.pruneRunFolders(root, 0, now + 400 * day), 0, "0 keeps everything");
+  const settings = join(root, "settings.json");
+  writeFileSync(settings, JSON.stringify({ keepRunsDays: 7 }));
+  assert.equal(extension.readKeepDays(settings), 7);
+  writeFileSync(settings, JSON.stringify({ keepRunsDays: -1 }));
+  assert.equal(extension.readKeepDays(settings), 30);
 });

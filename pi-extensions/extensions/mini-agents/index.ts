@@ -19,8 +19,8 @@ import { createConfig } from "./config.ts";
 import { readGithubPr } from "./github.ts";
 import { alwaysDenied, classify, keyOf, nextTier, pickModel, THINKING_LEVELS, type ModelInfo, type Tier } from "./models.ts";
 import { parseContext, selectSkills } from "./context.ts";
-import { readDefaults, readSettings } from "./settings.ts";
-import { claimRuns, loadRecords, releaseRuns, saveRecord } from "./store.ts";
+import { readDefaults, readKeepDays, readSettings } from "./settings.ts";
+import { claimRuns, loadRecords, pruneRunFolders, releaseRuns, saveRecord } from "./store.ts";
 import {
   addLog, boundedSummary, completionLine, contentText, conversationText, formatReport, ICON, isLive, jobLog, makeJob, NO_OUTPUT,
   parseConfidence, progressText, pruneRuns, widgetCap, widgetLines,
@@ -581,6 +581,12 @@ export default function miniAgents(pi: ExtensionAPI): void {
       return;
     }
     parentSession = session;
+    // Old finished runs are cleared once per Pi process, before this session's runs load.
+    const cleaned = globalThis as { miniAgentsPruned?: boolean };
+    if (!cleaned.miniAgentsPruned) {
+      cleaned.miniAgentsPruned = true;
+      pruneRunFolders(runsRoot, readKeepDays(configPath));
+    }
     const { records, maxId } = loadRecords(runsRoot, session);
     // Malformed records still reserve their IDs.
     nextId = Math.max(nextId, maxId + 1);
