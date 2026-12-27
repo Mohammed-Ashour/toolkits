@@ -1,143 +1,45 @@
 /**
- * mini-agents: named background agents inside the main Pi session. This file wires the runs to Pi's
- * tool, command, widget and session events; child.ts runs one child, store.ts saves runs, text.ts and
- * ui.ts render them, and config.ts owns the settings.
+ * mini-agents: named background agents inside the main Pi session. This file owns the run lifecycle
+ * and wires it to Pi's widget and session events. tool.ts and commands.ts are the two ways to act on
+ * runs; child.ts runs one child, store.ts saves runs, text.ts and ui.ts render them, and config.ts owns
+ * the settings.
  */
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { StringEnum } from "@earendil-works/pi-ai";
-import { Type } from "typebox";
 import {
   buildSessionContext, getAgentDir, ModelRuntime,
-  type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext, type ExtensionToolContext, type Skill,
+  type ExtensionAPI, type ExtensionContext, type ExtensionToolContext, type Skill,
 } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
-import { emptyStats, isProviderFailure, runJob, runLimitMs, START_TOOL, statsLine, uncallableTools, workspaceContext, type ChildResources, type RunStats } from "./child.ts";
-import { createConfig, overlayOptions } from "./config.ts";
+import { emptyStats, isProviderFailure, runJob, runLimitMs, statsLine, uncallableTools, workspaceContext, type ChildResources } from "./child.ts";
+import { createConfig } from "./config.ts";
 import { readGithubPr } from "./github.ts";
 import { alwaysDenied, classify, keyOf, nextTier, pickModel, THINKING_LEVELS, type ModelInfo, type Tier } from "./models.ts";
-import { parseContext, selectSkills, type ContextLevel } from "./context.ts";
-import { configOptions } from "./routing.ts";
-import { readDefaults, readSettings } from "./settings.ts";
-import { claimRuns, loadRecords, releaseRuns, saveRecord } from "./store.ts";
+import { parseContext, selectSkills } from "./context.ts";
+import { readDefaults, readKeepDays, readSettings } from "./settings.ts";
+import { claimRuns, loadRecords, pruneRunFolders, releaseRuns, saveRecord } from "./store.ts";
 import {
   addLog, boundedSummary, completionLine, contentText, conversationText, formatReport, ICON, isLive, jobLog, makeJob, NO_OUTPUT,
   parseConfidence, progressText, pruneRuns, widgetCap, widgetLines,
-  type AgentOptions, type AgentView, type Job, type ThinkingLevel,
+  type AgentView, type Job, type ThinkingLevel,
 } from "./text.ts";
-import { createDashboard, createPeekView, messageCard, type AgentDetail, type DashboardAction } from "./ui.ts";
+import { messageCard, type AgentDetail } from "./ui.ts";
+import { agentView, RETRY_RESERVE_MS, START_LIMIT_MS, UI_INTERVAL_MS, type Manager, type Prepared, type Run, type StartOptions } from "./run.ts";
+import { registerAgentTool } from "./tool.ts";
+import { registerCommands } from "./commands.ts";
+import { applyWorktree, checkoutRoot, commitWorktree, createWorktree, discardWorktree, hasUnappliedWork, worktreeCwd, type Worktree } from "./worktree.ts";
 
 export * from "./child.ts";
+export { parseStartCommand, type StartCommand } from "./commands.ts";
 export * from "./context.ts";
 export * from "./settings.ts";
 export * from "./store.ts";
 export * from "./text.ts";
 export * from "./ui.ts";
-
-interface Run {
-  id: number;
-  modelId: string;
-  /** Purpose tier when routing chose the model. */
-  tier?: Tier;
-  thinking: ThinkingLevel;
-  /** Thinking level the caller chose. It holds through an escalation or fallback. */
-  pinnedThinking?: ThinkingLevel;
-  /** Started by the model tool, so a bare `wait` covers it. */
-  fromModel: boolean;
-  /** Model of the first attempt when this run was escalated to a stronger one. At most one escalation. */
-  escalatedFrom?: string;
-  /** Model that could not serve the run when it moved to another one. At most one fallback. */
-  fallbackFrom?: string;
-  contextLevel: ContextLevel;
-  /** True once the run's final state is recorded, after any retry. Waiters use this, not the state. */
-  settled: boolean;
-  /** Pending `wait` calls covering this run. Read before it settles to choose the completion notice. */
-  awaiters: number;
-  /** Messages the parent sent to this run. A run that received any is never escalated. */
-  messages: number;
-  /** Wall-clock time when the current execution is cut off. */
-  deadline?: number;
-  /** Set when a retry failed and the first answer was kept. */
-  retryFailure?: string;
-  /** True once the run used its one retry (fallback or escalation), whether or not it succeeded. */
-  retried?: boolean;
-  /** Skill names the caller chose. A restored run resolves them against the session's skills when resumed. */
-  skillNames: string[];
-  task: string;
-  cwd: string;
-  job: Job;
-  options: AgentOptions;
-  model: Model<Api>;
-  resources: ChildResources;
-  /** The main session's context, or undefined for a run restored from disk until it is resumed. */
-  context?: ExtensionContext;
-  directory: string;
-  /** Set only after results.md was written successfully; cleared for follow-ups. */
-  reportPath?: string;
-  started: number;
-  /** Set once the run leaves starting/running; cleared when a follow-up restarts it. */
-  ended?: number;
-  stats: RunStats;
-  controller: AbortController;
-  done?: Promise<void>;
-}
-const START_LIMIT_MS = 60_000;
-/** Shortest gap between two progress redraws that change only activity, tokens or time. */
-const UI_INTERVAL_MS = 250;
-/** Most agents one model `start` or `wait` call handles. */
-const MAX_BATCH = 6;
-const WAIT_DEFAULT_SECONDS = 300;
-const WAIT_MAX_SECONDS = 1800;
-/** A retry needs at least this much of the run's time left. Otherwise the first answer stands. */
-const RETRY_RESERVE_MS = 5 * 60_000;
-
-/** Snapshot one run for rendering. `now` only matters while the run is still live. */
-function agentView(run: Run, now: number): AgentView {
-  return {
-    id: run.id, name: truncateToWidth(progressText(run.job.name), 80), state: run.job.state,
-    activity: progressText(run.job.activity), question: run.job.question ? progressText(run.job.question.text) : undefined,
-    model: run.model.id, tier: run.tier, thinking: run.thinking,
-    elapsedMs: (run.ended ?? now) - run.started, tokens: run.job.tokens, cost: run.job.cost,
-    confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom,
-  };
-}
-
-/** What `/mini-agents [flags] <name>: <purpose>` asks for. */
-export interface StartCommand {
-  name: string; purpose: string; readOnly?: false; web?: true; pr: boolean;
-  context?: string; skills?: string[];
-}
-/**
- * Parses a start command. `--context` and `--skills` take the next word, or a double-quoted
- * phrase; `--write`, `--web` and `--pr` stand alone. Everything else is `name: purpose`.
- */
-export function parseStartCommand(args: string): StartCommand {
-  const words = [...args.trim().matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]!);
-  const valued: Record<string, string | undefined> = {};
-  const flags = new Set<string>();
-  const rest: string[] = [];
-  for (let index = 0; index < words.length; index++) {
-    const word = words[index]!;
-    if (["--context", "--skills"].includes(word)) {
-      const value = words[++index];
-      if (!value) throw new Error(`${word} needs a value.`);
-      valued[word] = value;
-    } else if (["--write", "--web", "--pr"].includes(word)) flags.add(word);
-    else rest.push(word);
-  }
-  const request = rest.join(" ");
-  const separator = request.indexOf(":");
-  if (separator < 1) throw new Error("Use <name>: <purpose>, for example tests: check parser coverage.");
-  return {
-    name: request.slice(0, separator).trim(), purpose: request.slice(separator + 1).trim(), pr: flags.has("--pr"),
-    ...(flags.has("--write") ? { readOnly: false as const } : {}), ...(flags.has("--web") ? { web: true as const } : {}),
-    ...(valued["--context"] ? { context: valued["--context"] } : {}),
-    ...(valued["--skills"] ? { skills: valued["--skills"].split(",").map((name) => name.trim()).filter(Boolean) } : {}),
-  };
-}
+export * from "./worktree.ts";
 
 export default function miniAgents(pi: ExtensionAPI): void {
   const runs = new Map<number, Run>();
@@ -175,7 +77,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
       saveRecord(run.directory, {
         id: run.id, parentSession, name: run.job.name, purpose: run.task, cwd: run.cwd, model: run.modelId, tier: run.tier,
         thinking: run.thinking, pinnedThinking: run.pinnedThinking, context: run.contextLevel,
-        skills: run.skillNames, options: run.options, prSnapshot: run.resources.prSnapshot, state: run.job.state,
+        skills: run.skillNames, options: run.options, prSnapshot: run.resources.prSnapshot, worktree: run.resources.worktree, state: run.job.state,
         activity: run.job.activity, output: run.job.output, started: run.started, ended: run.ended, tokens: run.job.tokens,
         cost: run.job.cost, confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom,
         reportPath: run.reportPath, sessionFile: run.resources.sessionFile, stats: run.stats,
@@ -206,7 +108,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     activity: run.job.activity, model: run.modelId, tier: run.tier, thinking: run.thinking, options: run.options, cwd: run.cwd,
     tokens: run.job.tokens, cost: Math.round(run.job.cost * 1e4) / 1e4, stats: statsLine(run.stats),
     confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom, note: noteOf(run),
-    question: run.job.question?.text, reportPath: run.reportPath,
+    question: run.job.question?.text, reportPath: run.reportPath, worktree: run.resources.worktree,
   });
   /** Why a run kept its first answer: a retry that failed. */
   const noteOf = (run: Run): string | undefined => run.retryFailure;
@@ -307,10 +209,11 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const recent = active(run) ? jobLog(run.job).slice(-6).map(progressText)
       : run.job.state === "done" ? boundedSummary(run.job.output, run.reportPath, 600).split("\n").filter((line) => line.trim())
       : [run.job.activity];
-    return { purpose: run.task, context: run.contextLevel, skills: run.skillNames, stats: statsLine(run.stats), recent };
+    return { purpose: run.task, context: run.contextLevel, skills: run.skillNames, stats: statsLine(run.stats), recent, worktree: run.resources.worktree?.branch };
   }
+  /** Only shared-checkout writers hold the single writer slot; worktree writers run side by side. */
   function ensureWriterAvailable(except?: Run): void {
-    if ([...runs.values()].some((run) => run !== except && run.options.readOnly === false && active(run))) {
+    if ([...runs.values()].some((run) => run !== except && run.options.readOnly === false && run.options.isolation !== "worktree" && active(run))) {
       throw new Error("A writable mini-agent is already active. Wait or stop it before starting another writer.");
     }
   }
@@ -467,6 +370,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     } finally {
       clearTimeout(timer);
     }
+    const worktree = run.resources.worktree && await commitRun(run, run.resources.worktree);
     // Write the report before releasing waiters so a storage failure still marks the run failed.
     run.ended ??= Date.now();
     const reportPath = join(run.directory, "results.md");
@@ -478,7 +382,8 @@ export default function miniAgents(pi: ExtensionAPI): void {
       ...(run.escalatedFrom ? [`escalated from ${run.escalatedFrom}`] : []),
       ...(run.fallbackFrom ? [`fell back from ${run.fallbackFrom}`] : []),
       ...(note ? [note] : []),
-    ]);
+      ...(worktree ? [`${worktree.line} · untracked files were not carried`] : []),
+    ]) + (worktree?.stat ? `\n\n\`\`\`text\n${worktree.stat}\n\`\`\`` : "");
     writeFileSync(join(run.directory, "agent.log"), `${jobLog(run.job).join("\n")}\n`, { mode: 0o600 });
     writeFileSync(reportPath, report, { mode: 0o600 });
     run.reportPath = reportPath;
@@ -486,7 +391,8 @@ export default function miniAgents(pi: ExtensionAPI): void {
     awaited = run.awaiters > 0;
     markSettled(run);
     if (shuttingDown) return;
-    const header = completionLine(agentView(run, run.ended));
+    const header = completionLine(agentView(run, run.ended))
+      + (worktree ? `\n\nWorktree: ${worktree.line}${worktree.stat ? ` · ${worktree.stat.split("\n").at(-1)!.trim()}` : ""}` : "");
     // A pending wait already returns the answer, so the chat gets only the header and report path.
     // Notices sent with triggerTurn:false still enter the model context, so repeating it wastes tokens.
     const content = awaited ? `${header}\n\nReport: ${reportPath}` : (() => {
@@ -500,6 +406,16 @@ export default function miniAgents(pi: ExtensionAPI): void {
     // The result is already in the chat; only a run that didn't finish also gets a toast.
     if (run.job.state !== "done") uiContext?.ui.notify(`Mini-agent #${run.id} ${run.job.name}: ${run.job.state}. Details are in the conversation.`, "warning");
     refresh();
+  }
+  /** Commits a settled worktree run to its branch. A Git failure is reported in the result, never thrown. */
+  async function commitRun(run: Run, worktree: Worktree): Promise<{ line: string; stat: string }> {
+    const where = `branch \`${worktree.branch}\` · worktree \`${worktree.path}\``;
+    try {
+      const { commit, stat } = await commitWorktree(worktree, `mini-agent #${run.id}: ${run.job.name}`);
+      return { line: `${where} · ${commit ? `committed ${commit}` : "no changes"}`, stat };
+    } catch (error) {
+      return { line: `${where} · commit failed: ${progressText(String(error))}`, stat: "" };
+    }
   }
   function launch(run: Run, prompt: string): void {
     run.job.state = "starting";
@@ -541,19 +457,6 @@ export default function miniAgents(pi: ExtensionAPI): void {
     }
   }
 
-  interface StartOptions extends AgentOptions {
-    name: string; purpose: string; model?: string; thinking?: unknown;
-    /** `none`, `project` or `conversation`. */
-    context?: unknown;
-    /** Skill names the child is told about; `*` for all. */
-    skills?: string[];
-  }
-  /** A start that passed every check. Nothing has been registered yet. */
-  interface Prepared {
-    name: string; purpose: string; cwd: string; model: Model<Api>; tier?: Tier; thinking: ThinkingLevel; pinnedThinking?: ThinkingLevel;
-    options: AgentOptions; context: ContextLevel; conversation?: string; skills: Skill[];
-    parent?: ExtensionToolContext; manual: boolean; ctx: ExtensionContext;
-  }
   /** Each distinct warning shows once per session, once a UI is bound. */
   const warned = new Set<string>();
   function warnOnce(message: string): void {
@@ -572,10 +475,16 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const purpose = params.purpose.trim();
     if (!name || !purpose) throw new Error("An agent needs a name and purpose.");
     const readOnly = params.readOnly ?? true;
+    const isolation = params.isolation ?? "shared";
+    if (isolation !== "shared" && isolation !== "worktree") throw new Error('isolation must be "shared" or "worktree".');
+    if (isolation === "worktree") {
+      if (readOnly) throw new Error('isolation "worktree" is for writable agents. Add readOnly: false.');
+      checkoutRoot(ctx.cwd);
+    }
     const context = parseContext(params.context);
     const chosenSkills = selectSkills(skills, params.skills);
     if (!readOnly) {
-      ensureWriterAvailable();
+      if (isolation === "shared") ensureWriterAvailable();
       if (!parent && !manual) throw new Error("Writable execution needs a checked parent tool context.");
       // Writers follow the project's rules, so they always start with at least the project context.
       if (context === "none") throw new Error("A writable agent needs context project or conversation.");
@@ -614,7 +523,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const cappedThinking = tierThinking && THINKING_LEVELS.indexOf(tierThinking) < THINKING_LEVELS.indexOf(parentThinking) ? tierThinking : parentThinking;
     return {
       name, purpose, cwd: ctx.cwd, model, tier: routed?.tier, thinking: pinnedThinking || routed?.thinking || cappedThinking, pinnedThinking,
-      options: { readOnly, web: !!params.web, pr: !!params.pr, tools: params.tools },
+      options: { readOnly, web: !!params.web, pr: !!params.pr, tools: params.tools, ...(isolation === "worktree" ? { isolation } : {}) },
       context, conversation, skills: chosenSkills, parent, manual, ctx,
     };
   }
@@ -660,7 +569,13 @@ export default function miniAgents(pi: ExtensionAPI): void {
     bindUI(ctx);
     persist(run);
     run.done = (async () => {
-      const workspace = workspaceContext(cwd);
+      if (plan.options.isolation === "worktree") {
+        run.job.activity = "Creating worktree";
+        refresh();
+        run.resources.worktree = await createWorktree(cwd, directory, run.id, name);
+        persist(run);
+      }
+      const workspace = workspaceContext(run.resources.worktree ? worktreeCwd(run.resources.worktree, cwd) : cwd);
       if (manual) {
         run.job.activity = "Waiting for main-session startup tool";
         refresh();
@@ -694,6 +609,12 @@ export default function miniAgents(pi: ExtensionAPI): void {
       return;
     }
     parentSession = session;
+    // Old finished runs are cleared once per Pi process, before this session's runs load.
+    const cleaned = globalThis as { miniAgentsPruned?: boolean };
+    if (!cleaned.miniAgentsPruned) {
+      cleaned.miniAgentsPruned = true;
+      pruneRunFolders(runsRoot, readKeepDays(configPath));
+    }
     const { records, maxId } = loadRecords(runsRoot, session);
     // Malformed records still reserve their IDs.
     nextId = Math.max(nextId, maxId + 1);
@@ -714,7 +635,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
         };
         // Skills are resolved when the run resumes, once the session's skills are known.
         run.resources = resourcesFor(run, { context: record.context, thinkingLevel: record.thinking, sessionFile: record.sessionFile,
-          prSnapshot: record.prSnapshot && existsSync(record.prSnapshot.diffPath) ? record.prSnapshot : undefined });
+          prSnapshot: record.prSnapshot && existsSync(record.prSnapshot.diffPath) ? record.prSnapshot : undefined, worktree: record.worktree });
         runs.set(run.id, run);
         // A run that was live when the session closed is saved as interrupted from now on.
         if (record.state === "interrupted") persist(run);
@@ -763,19 +684,74 @@ export default function miniAgents(pi: ExtensionAPI): void {
     if (run.job.state === "interrupted") {
       if (run.options.pr && !run.resources.prSnapshot) throw new Error("This agent's saved PR snapshot is gone, so it can't resume on the same revision. Start a fresh review.");
     } else if (run.controller.signal.aborted || ["failed", "cancelled"].includes(run.job.state)) throw new Error("This agent is closed. Start a new agent.");
-    if (!active(run) && run.options.readOnly === false) ensureWriterAvailable(run);
+    // Finished but not yet settled: its report or worktree commit is still being written.
+    if (!active(run) && !run.settled) throw new Error(`Mini-agent #${run.id} is still finishing. Message it again in a moment.`);
+    if (run.managing) throw new Error(`Mini-agent #${run.id}'s worktree is being ${run.managing === "apply" ? "applied" : "discarded"}. Message it again when that is done.`);
+    if (active(run) || run.options.readOnly !== false) return;
+    if (run.options.isolation !== "worktree") ensureWriterAvailable(run);
+    else if (!run.resources.worktree || !existsSync(run.resources.worktree.path)) throw new Error("This agent's worktree is gone. Start a new agent.");
+  }
+  /** The worktree of a settled run, for apply and discard. */
+  function settledWorktree(run: Run): Worktree {
+    if (!run.settled || active(run)) throw new Error(`Mini-agent #${run.id} is still running. Wait for it or stop it first.`);
+    const worktree = run.resources.worktree;
+    if (worktree) return worktree;
+    throw new Error(run.options.isolation === "worktree" ? `Mini-agent #${run.id}'s worktree was discarded.` : `Mini-agent #${run.id} has no worktree. Only writers started with isolation "worktree" have one.`);
+  }
+  /**
+   * Commits a settled run's pending work (left by a failed finish commit or a crash), then brings its branch's
+   * work since the last apply into the checkout, and remembers what was applied.
+   */
+  async function apply(run: Run): Promise<{ files: string[]; conflicts: string[] }> {
+    const worktree = managed(run, "apply");
+    try {
+      // A worktree folder that is gone still leaves its branch's committed work to apply.
+      if (existsSync(worktree.path)) await commitWorktree(worktree, `mini-agent #${run.id}: ${run.job.name}`);
+      const { files, conflicts, applied } = await applyWorktree(worktree);
+      worktree.applied = applied;
+      persist(run);
+      return { files, conflicts };
+    } finally {
+      run.managing = undefined;
+      refresh();
+    }
+  }
+  /** Claims a settled run's worktree for one apply or discard at a time; messages wait until it is released. */
+  function managed(run: Run, kind: "apply" | "discard"): Worktree {
+    const worktree = settledWorktree(run);
+    if (run.managing) throw new Error(`Mini-agent #${run.id}'s worktree is already being ${run.managing === "apply" ? "applied" : "discarded"}.`);
+    run.managing = kind;
+    return worktree;
+  }
+  /** True when a settled run's worktree holds work that apply has not brought over yet. */
+  const unapplied = (run: Run): Promise<boolean> => run.resources.worktree ? hasUnappliedWork(run.resources.worktree) : Promise.resolve(false);
+  /** Removes a settled run's worktree, and its branch while Git still has it there. Messages wait until it is done. */
+  async function discard(run: Run): Promise<{ branchDeleted: boolean }> {
+    const worktree = managed(run, "discard");
+    try {
+      const outcome = await discardWorktree(worktree);
+      run.resources.worktree = undefined;
+      persist(run);
+      return outcome;
+    } finally {
+      run.managing = undefined;
+      refresh();
+    }
   }
   function message(run: Run, text: string, ctx?: ExtensionContext): void {
     if (!text.trim()) throw new Error("A message cannot be blank.");
     ensureMessageable(run);
-    if (run.job.state === "interrupted") {
-      // A restored run takes the current session's context; a writer needs the tool call's checked executor.
-      run.context = ctx ?? uiContext;
+    // A restored run takes the current session's context, and a restored writer the tool call's checked
+    // executor, whether it was interrupted or had finished.
+    if (!run.context && !active(run)) {
       if (run.options.readOnly === false) {
         const parent = ctx && "executeTool" in ctx ? ctx as ExtensionToolContext : undefined;
         if (!parent) throw new Error("Resume a writable agent with the mini_agents message action.");
         run.resources.parent = parent;
       }
+      run.context = ctx ?? uiContext;
+    }
+    if (run.job.state === "interrupted") {
       const found = skills.filter((skill) => run.skillNames.includes(skill.name));
       const missing = run.skillNames.filter((name) => !found.some((skill) => skill.name === name));
       if (missing.length) addLog(run.job, `skills no longer available: ${missing.join(", ")}`);
@@ -884,200 +860,13 @@ export default function miniAgents(pi: ExtensionAPI): void {
     });
   }
 
-  const thinkingSchema = Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, { description: "start: thinking level; default is the routed tier's level, else the parent's" }));
-  const contextFields = {
-    context: Type.Optional(StringEnum(["none", "project", "conversation"] as const, { description: "start: what it starts with besides the task: none, project (default; AGENTS.md and named skills) or conversation (plus your recent conversation)" })),
-    skills: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "start: skill names the agent may use, or [\"*\"] for all. Default none." })),
+  const manager: Manager = {
+    runs, pendingStarts, isClosed: () => shuttingDown, bindUI, active, prepare, makeRunDirectory, launchRun, start, find, stop, message,
+    ensureMessageable, ensureWriterAvailable, apply, discard, unapplied, summary, briefView, answerOf, waitRuns, dashboardRows, dashboardDetail,
+    setSkills: (list) => { skills = list; },
+    setPeek: (run) => { peekTarget = run; refresh(); },
   };
-  pi.registerTool({
-    name: START_TOOL, label: "Mini-agents", exposure: "model-only",
-    description: `Background mini-agents for side research, reviews and broad searches, which keeps your own context small. With context none an agent starts with nothing from this session, for an independent view. To run several at once, start them in one call with agents:[{name,purpose}, ...] (max 6), then call wait with their ids instead of polling status. wait returns each agent's state, confidence and a short answer once all are finished (with until:"any", as soon as one is, so you can act on early results and wait again for the rest), one asks a question (once per question), or timeoutSeconds (default 300, max 1800) passes; the full reports are in the paths it returns. An unknown ID is reported as state unknown. A wait with no running agents of yours returns outcome none. start also accepts a single name and purpose, with optional readOnly (default true), web, pr, tools, model, thinking, context and skills. A failed model is retried once on another provider when the error says the model or provider cannot serve it. list, status, message and stop manage agents; runs are saved, so after a restart list shows them and a message resumes an interrupted one. A pending question needs a message reply with its agent ID. At most one writable agent runs at a time. Only use token when supplied by /mini-agents for manual startup.`,
-    parameters: Type.Object({
-      action: StringEnum(["start", "wait", "list", "status", "message", "stop"] as const),
-      id: Type.Optional(Type.Integer({ minimum: 1 })),
-      ids: Type.Optional(Type.Array(Type.Integer({ minimum: 1 }), { maxItems: MAX_BATCH, description: "wait: agent IDs. Default: agents this model started that are still running." })),
-      timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: WAIT_MAX_SECONDS, description: "wait: give up after this many seconds" })),
-      until: Type.Optional(StringEnum(["all", "any"] as const, { description: "wait: return when all listed agents finish (default) or as soon as any one does" })),
-      agents: Type.Optional(Type.Array(Type.Object({
-        name: Type.String({ minLength: 1, maxLength: 80 }), purpose: Type.String({ minLength: 1 }),
-        readOnly: Type.Optional(Type.Boolean()), web: Type.Optional(Type.Boolean()), pr: Type.Optional(Type.Boolean()),
-        tools: Type.Optional(Type.Array(Type.String())), model: Type.Optional(Type.String()), thinking: thinkingSchema,
-        ...contextFields,
-      }), { minItems: 1, maxItems: MAX_BATCH, description: "start: several agents at once, all validated before any starts" })),
-      name: Type.Optional(Type.String({ minLength: 1, maxLength: 80 })),
-      purpose: Type.Optional(Type.String({ minLength: 1 })),
-      message: Type.Optional(Type.String({ minLength: 1 })),
-      readOnly: Type.Optional(Type.Boolean()), web: Type.Optional(Type.Boolean()), pr: Type.Optional(Type.Boolean()),
-      tools: Type.Optional(Type.Array(Type.String())), model: Type.Optional(Type.String()), thinking: thinkingSchema,
-      ...contextFields,
-      token: Type.Optional(Type.String()),
-    }),
-    async execute(_id, params, signal, onUpdate, ctx) {
-      signal?.throwIfAborted();
-      if (shuttingDown) throw new Error("Session is closed.");
-      bindUI(ctx);
-      let result: unknown;
-      if (params.token) {
-        const pending = pendingStarts.get(params.token);
-        if (params.action !== "start" || !pending) throw new Error("No authorized mini-agent startup is pending for this token.");
-        pendingStarts.delete(params.token); pending(ctx);
-        result = { started: true };
-      } else if (params.action === "start") {
-        if (params.agents) {
-          if (params.name || params.purpose) throw new Error("Use name and purpose for one agent, or agents for several, not both.");
-          if (params.agents.length > MAX_BATCH) throw new Error(`Start at most ${MAX_BATCH} agents per call.`);
-          // Validate every entry before launching any, so one bad entry starts nothing.
-          const plans = params.agents.map((agent) => prepare(agent, ctx, ctx));
-          if (plans.filter((plan) => plan.options.readOnly === false).length > 1) throw new Error("Only one writable agent can start per call.");
-          // Every directory exists before the first launch, so a failure here starts nothing.
-          const directories = plans.map(() => makeRunDirectory());
-          result = plans.map((plan, index) => summary(launchRun(plan, true, directories[index])));
-        } else {
-          if (!params.name || !params.purpose) throw new Error("start requires name and purpose, or agents.");
-          result = summary(launchRun(prepare({ ...params, name: params.name, purpose: params.purpose }, ctx, ctx), true));
-        }
-      } else if (params.action === "wait") {
-        const ids = params.ids?.length ? [...new Set(params.ids)]
-          : [...runs.values()].filter((run) => run.fromModel && !run.settled).map((run) => run.id);
-        if (!ids.length) result = { outcome: "none", agents: [] };
-        else {
-          const seconds = Math.min(params.timeoutSeconds ?? WAIT_DEFAULT_SECONDS, WAIT_MAX_SECONDS);
-          const progress = (line: string): void => { onUpdate?.({ content: [{ type: "text", text: line }], details: undefined }); };
-          const outcome = await waitRuns(ids, seconds * 1000, signal, progress, params.until === "any");
-          // Unknown or pruned IDs are reported per agent instead of failing the whole wait.
-          result = { outcome, agents: ids.map((id) => { const run = runs.get(id); return run ? briefView(run) : { id, state: "unknown" }; }) };
-        }
-      } else if (params.action === "list") result = [...runs.values()].map(summary);
-      else {
-        const run = find(params.id);
-        if (params.action === "stop") stop(run);
-        if (params.action === "message") message(run, params.message || "", ctx);
-        result = { ...summary(run), summary: answerOf(run), log: jobLog(run.job).slice(-12).map(progressText) };
-      }
-      // Compact JSON: the parent reads this as context, so no indentation.
-      return { content: [{ type: "text", text: JSON.stringify(result) }], details: result };
-    },
-  });
+  registerAgentTool(pi, manager);
 
-  async function choose(ctx: ExtensionCommandContext, id?: string, waiting = false): Promise<Run | undefined> {
-    if (id) return find(Number(id.replace(/^#/, "")));
-    const candidates = [...runs.values()].filter((run) => !waiting || run.job.question);
-    if (!candidates.length) { ctx.ui.notify("No matching mini-agents.", "info"); return; }
-    const labels = candidates.map((run) => `#${run.id} ${run.job.name} · ${run.job.state} · ${truncateToWidth(progressText(run.task), 60)}`);
-    const selection = await ctx.ui.select("Choose mini-agent", labels);
-    return candidates[labels.indexOf(selection || "")];
-  }
-  /** Overlay dashboard. Each key resolves to one action; the action runs, then the dashboard reopens on the same agent. */
-  async function openDashboard(ctx: ExtensionContext, selected?: number): Promise<void> {
-    let current = selected;
-    for (;;) {
-      const action = await ctx.ui.custom<DashboardAction | undefined>((tui, theme, _keys, done) => createDashboard({
-        tui, theme, selected: current, rows: dashboardRows, detail: dashboardDetail, done,
-      }), overlayOptions);
-      if (!action) return;
-      try {
-        if (action.kind === "stopAll") {
-          const live = [...runs.values()].filter(active);
-          if (!live.length) { ctx.ui.notify("No active mini-agents.", "info"); continue; }
-          if (await ctx.ui.confirm("Stop active mini-agents?", `Stops ${live.length} running. Cancellation does not undo edits.`)) for (const run of live) stop(run);
-          continue;
-        }
-        current = action.id;
-        const run = find(action.id);
-        if (action.kind === "stop") stop(run);
-        else if (action.kind === "log") {
-          await ctx.ui.custom<void>((tui, theme, _keys, done) => createPeekView(() => `#${run.id} ${run.job.name} · ${run.job.activity}`, run.job, tui, theme, done), overlayOptions);
-        } else {
-          if (action.kind === "reply" && !run.job.question) throw new Error("No question is waiting for this agent.");
-          ensureMessageable(run);
-          const text = await ctx.ui.input(`${action.kind === "reply" ? "Reply to" : "Message"} #${run.id} ${run.job.name}`, run.job.question?.text);
-          if (text?.trim()) message(run, text, ctx);
-        }
-      } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
-    }
-  }
-
-  const help = [
-    "/mini-agents                 dashboard of all agents (also Ctrl+\\): ↑↓ select · Enter log · m message · r reply · s stop · x stop active",
-    "/mini-agents [--context none|project|conversation] [--skills a,b] [--write] [--web] [--pr] <name>: <purpose>",
-    "/mini-agents list | help",
-    "/mini-agents config          settings panel: model, routing, budget, free models, thinking, blocked models (each change saved at once)",
-    "/mini-agents config model <provider/id|auto> | routing on|off | budget <frugal|balanced|max> | free on|off",
-    "/mini-agents config thinking <fast|default|strong> <level> | deny [add|remove|clear] <globs>",
-    "/mini-agents peek [id] | peek log [id] | peek close",
-    "/mini-agents message <id> <text> | reply <id> <answer>",
-    "/mini-agents stop [id|all]",
-    "Outside the terminal UI, bare config prints the settings and the tier preview.",
-    "Read-only by default. --write uses the parent's checked tools in the shared checkout.",
-    "Messages queue after current work, answer pending questions, or resume a completed or interrupted conversation.",
-  ];
-
-  // Ctrl+\ is free in Pi's defaults (docs/keybindings.md) and every terminal sends it (0x1c)
-  // without extra settings, unlike Alt/Option on macOS. Rebind with the keybindings file if needed.
-  pi.registerShortcut("ctrl+\\", {
-    description: "Open the mini-agents dashboard",
-    handler: async (ctx) => {
-      if (ctx.mode !== "tui") return;
-      bindUI(ctx);
-      await openDashboard(ctx);
-    },
-  });
-
-  pi.registerCommand("mini-agents", {
-    description: "Named background agents: dashboard (no args), start, list, peek, message, reply, stop, config, help",
-    getArgumentCompletions(prefix) {
-      // `config ...` completes its own words: the typed prefix is replaced by the full choice.
-      const words = prefix.split(/\s+/);
-      if (words[0] === "config" && words.length > 1) {
-        const typed = words.at(-1) ?? "";
-        const items = configOptions(words.slice(1, -1)).filter((value) => value.startsWith(typed))
-          .map((value) => ({ value: [...words.slice(0, -1), value].join(" "), label: value }));
-        return items.length ? items : null;
-      }
-      if (/\s/.test(prefix)) return null;
-      const items = ["list", "config", "peek", "message", "reply", "stop", "help", "--context", "--skills", "--write", "--web", "--pr"]
-        .filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value }));
-      return items.length ? items : null;
-    },
-    async handler(args, ctx) {
-      const parts = args.trim().split(/\s+/).filter(Boolean);
-      // Config works in every mode: bare opens the panel in the TUI and prints otherwise.
-      if (parts[0] === "config") {
-        try { await configCommand(ctx, args.trim().slice("config".length).trim()); } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
-        return;
-      }
-      if (ctx.mode !== "tui") { ctx.ui.notify("/mini-agents requires Pi's terminal UI. Use the mini_agents tool in other modes.", "error"); return; }
-      bindUI(ctx);
-      skills = ctx.getSystemPromptOptions().skills || [];
-      try {
-        if (!args.trim()) { await openDashboard(ctx); return; }
-        const [command, ...rest] = args.trim().split(/\s+/);
-        if (command === "help") { ctx.ui.notify(help.join("\n"), "info"); return; }
-        if (command === "list") { ctx.ui.notify([...runs.values()].map((run) => `#${run.id} ${run.job.name} · ${run.job.state} · ${run.task}${run.job.question ? ` · Question: ${run.job.question.text}` : ""}`).join("\n") || "No mini-agents yet.", "info"); return; }
-        if (command === "peek" && rest[0] === "close") { peekTarget = undefined; refresh(); return; }
-        if (["peek", "stop", "message", "reply"].includes(command)) {
-          if (command === "stop" && rest[0] === "all") { for (const run of runs.values()) stop(run); return; }
-          const fullLog = command === "peek" && rest[0] === "log";
-          const run = await choose(ctx, rest[fullLog ? 1 : 0], command === "reply");
-          if (!run) return;
-          if (command === "stop") { stop(run); return; }
-          if (command === "message" || command === "reply") {
-            if (command === "reply" && !run.job.question) throw new Error("No question is waiting for this agent.");
-            const text = rest.slice(1).join(" ") || await ctx.ui.input(`Message #${run.id} ${run.job.name}`, run.job.question?.text);
-            if (text?.trim()) message(run, text, ctx);
-            return;
-          }
-          if (fullLog) await ctx.ui.custom<void>((tui, theme, _keys, done) => createPeekView(() => `#${run.id} ${run.job.name} · ${run.job.activity}`, run.job, tui, theme, done), overlayOptions);
-          else { peekTarget = run; refresh(); }
-          return;
-        }
-        const params = parseStartCommand(args);
-        if (params.readOnly !== false) { await start(params, ctx); return; }
-        ensureWriterAvailable();
-        if (!pi.getActiveTools().includes(START_TOOL)) throw new Error(`Enable ${START_TOOL} before starting a writable agent.`);
-        if (!await ctx.ui.confirm("Start writable mini-agent?", "It uses this session's checked tools in your current checkout. Avoid editing the same files.")) return;
-        await start(params, ctx, undefined, true);
-      } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
-    },
-  });
+  registerCommands(pi, manager, configCommand);
 }

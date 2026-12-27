@@ -2,13 +2,14 @@
  * Saved runs. Each run folder holds `run.json` with everything needed to list the run, show its result
  * and resume it after `/reload` or a restart; the child's conversation file sits next to it.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentOptions, Confidence, State, ThinkingLevel } from "./text.ts";
 import type { ContextLevel } from "./context.ts";
 import type { RunStats } from "./child.ts";
 import type { PrSnapshot } from "./github.ts";
 import type { Tier } from "./models.ts";
+import type { Worktree } from "./worktree.ts";
 
 export const RECORD_FILE = "run.json";
 const VERSION = 1;
@@ -31,6 +32,8 @@ export interface RunRecord {
   options: AgentOptions;
   /** The pinned PR a `pr` run reviews, so a resumed run keeps reading the same revision. */
   prSnapshot?: PrSnapshot;
+  /** The worktree and branch of an isolation `worktree` writer, until it is discarded. */
+  worktree?: Worktree;
   state: State;
   activity: string;
   output: string;
@@ -69,6 +72,7 @@ export function validRecord(value: unknown): value is RunRecord {
     && STATES.includes(r.state as string) && CONTEXTS.includes(r.context as string)
     && Array.isArray(r.skills) && r.skills.every(isText) && !!r.options && typeof r.options === "object"
     && isCount(r.started) && isCount(r.tokens) && isCount(r.cost)
+    && (r.worktree === undefined || !!r.worktree && typeof r.worktree === "object" && ["path", "branch", "base", "checkout"].every((key) => isText((r.worktree as Record<string, unknown>)[key])))
     && !!stats && typeof stats === "object" && ["turns", "modelMs", "toolMs", "tools", "inputTokens", "outputTokens"].every((key) => isCount(stats[key]));
 }
 
@@ -147,4 +151,33 @@ export function releaseRuns(root: string, parentSession: string, token: string):
   try {
     if (JSON.parse(readFileSync(path, "utf8")).token === token) rmSync(path, { force: true });
   } catch { /* already gone */ }
+}
+
+/**
+ * Deletes run folders older than `keepDays`, by when the run ended (or, for a folder without a record,
+ * when it last changed). Never deletes a live or interrupted run, or one with a worktree that still holds
+ * work. `keepDays` 0 keeps everything. Returns how many folders were deleted; a folder that can't be
+ * deleted is skipped.
+ */
+export function pruneRunFolders(root: string, keepDays: number, now = Date.now()): number {
+  if (!(keepDays > 0) || !existsSync(root)) return 0;
+  const cutoff = now - keepDays * 86_400_000;
+  let removed = 0;
+  for (const entry of readdirSync(root, { withFileTypes: true })) {
+    if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
+    const directory = join(root, entry.name);
+    // A worktree folder may hold work, whatever the record says (or if there is none): Git cleanup is discard's job.
+    if (existsSync(join(directory, "worktree"))) continue;
+    const value = readJson(directory) as Record<string, unknown> | undefined;
+    let finished: number;
+    if (value && typeof value === "object") {
+      if (!["done", "failed", "cancelled"].includes(value.state as string) || value.worktree) continue;
+      finished = typeof value.ended === "number" ? value.ended : typeof value.started === "number" ? value.started : now;
+    } else {
+      try { finished = statSync(directory).mtimeMs; } catch { continue; }
+    }
+    if (finished >= cutoff) continue;
+    try { rmSync(directory, { recursive: true, force: true }); removed++; } catch { /* skipped */ }
+  }
+  return removed;
 }

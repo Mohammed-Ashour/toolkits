@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { getEventListeners } from "node:events";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, mock, test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -48,9 +48,10 @@ function fixture() { return mkdtempSync(join(temporary, "case-")); }
  * models (lite < pro < max). `fail` lists model IDs that return HTTP 400, and `confidence` maps a
  * model ID to the `Confidence:` line it ends with. `failAfter` maps a model ID to how many requests it
  * serves before it starts failing. A purpose containing `GATE-<name>` holds its
- * response until `open("<name>")`, so tests can control finishing order.
+ * response until `open("<name>")`, so tests can control finishing order. With `writes`, a user message
+ * containing `WRITE-<word>` gets a `write` of `<word>` to shared.txt.
  */
-async function modelServer(mode = "success", { extraModel = false, ladder = false, fail = [], failAfter = {}, confidence = {}, outputPrice = 0, toolOnly = [], hangs = [], failStatus = 400 } = {}) {
+async function modelServer(mode = "success", { extraModel = false, ladder = false, fail = [], failAfter = {}, confidence = {}, outputPrice = 0, toolOnly = [], hangs = [], failStatus = 400, writes = false } = {}) {
   const requests = [];
   const gates = new Map();
   const gate = (name) => {
@@ -106,6 +107,11 @@ async function modelServer(mode = "success", { extraModel = false, ladder = fals
     } else if (mode === "web" && requests.length === 1 && requests[0].tools.some((tool) => tool.function.name === "web_enable")) {
       response.write(chunk({ role: "assistant", tool_calls: [{ index: 0, id: "enable-web", type: "function",
         function: { name: "web_enable", arguments: "{}" } }] }));
+      response.write(chunk({}, "tool_calls"));
+    } else if (writes && parsed.messages.at(-1).role === "user" && /WRITE-(\w+)/.test(JSON.stringify(parsed.messages.at(-1).content))) {
+      const word = /WRITE-(\w+)/.exec(JSON.stringify(parsed.messages.at(-1).content))[1];
+      response.write(chunk({ role: "assistant", tool_calls: [{ index: 0, id: `write-${word}`, type: "function",
+        function: { name: "write", arguments: JSON.stringify({ path: "shared.txt", content: `${word}\n` }) } }] }));
       response.write(chunk({}, "tool_calls"));
     } else if (toolOnly.includes(parsed.model)) {
       // A response with a tool call and no text, so it has usage but no answer.
@@ -1185,6 +1191,39 @@ test("a child's second identical read sends the model a pointer, not a second co
   } finally { await h.close(); }
 });
 
+/** The text of a chat message, whether its content is a string or parts. */
+const textOf = (message) => typeof message.content === "string" ? message.content : message.content.map((part) => part.text ?? "").join("");
+/** The first request a named agent sent. */
+const firstOf = (service, name) => service.requests.find((request) => JSON.stringify(request).includes(`named ${name}.`));
+
+test("agents of one batch send byte-identical system prompts and the same first-message prefix up to their own task", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  try {
+    await manage(h, { action: "start", agents: [
+      { name: "alpha", purpose: "Check retries" }, { name: "beta", purpose: "Check timeouts" },
+    ] });
+    await waitFor(() => h.reports.length === 2);
+    const [alpha, beta] = [firstOf(service, "alpha"), firstOf(service, "beta")];
+    assert.equal(alpha.messages[0].role, "system");
+    assert.equal(JSON.stringify(alpha.messages[0]), JSON.stringify(beta.messages[0]));
+    assert.doesNotMatch(textOf(alpha.messages[0]), /alpha|Check retries/);
+    const [a, b] = [textOf(alpha.messages[1]), textOf(beta.messages[1])];
+    const own = a.indexOf("You are a background mini-agent named alpha.");
+    assert.ok(own > 0);
+    assert.equal(a.slice(0, own), b.slice(0, own));
+    assert.ok(a.indexOf("<launch_workspace>") < own, "the launch workspace comes before the agent's own part");
+    assert.match(a.slice(own), /Purpose: Check retries$/);
+    // A follow-up continues the conversation and does not repeat the agent's name.
+    await manage(h, { action: "message", id: 1, message: "Now FOLLOWUP-MARKER the sad paths" });
+    await waitFor(() => h.reports.length === 3);
+    const followUp = service.requests.at(-1);
+    assert.match(JSON.stringify(followUp), /FOLLOWUP-MARKER/);
+    assert.equal(JSON.stringify(followUp).split("You are a background mini-agent named alpha.").length, 2, "the name stays once, in the first message");
+    assert.equal((await manage(h, { action: "status", id: 1 })).state, "done");
+  } finally { await h.close(); }
+});
+
 test("thinking: an explicit level holds, a chosen model takes the parent's level capped at the purpose's tier with routing on, and the parent's without it", async () => {
   const service = await modelServer("success", { extraModel: true });
   const h = commandHarness(service);
@@ -1426,6 +1465,25 @@ test("the dashboard shows the selected agent's details beside the list when wide
   assert.ok(narrow.some((line) => line === "gpt-6.2-sol · high"));
 });
 
+test("the dashboard shows a worktree line, and a and d act only on worktree agents", () => {
+  let worktree;
+  const actions = [];
+  const dashboard = extension.createDashboard({ rows: () => [view({ state: "done" })], detail: () => ({ purpose: "Edit", context: "project", skills: [], stats: "", recent: [], worktree }),
+    tui: { requestRender: () => {}, terminal: { rows: 40 } }, theme: plain, done: (action) => actions.push(action) });
+  try {
+  dashboard.handleInput("a");
+  assert.match(dashboard.render(130).at(-1), /#4 has no worktree/);
+  assert.ok(!dashboard.render(130).some((line) => /worktree mini-agents/.test(line)));
+  worktree = "mini-agents/4-auth-review";
+  dashboard.handleInput("\x1b[B");
+  const lines = dashboard.render(130);
+  assert.ok(lines.some((line) => / │ worktree mini-agents\/4-auth-review$/.test(line)));
+  assert.match(lines.at(-1), /a apply · d discard/);
+  dashboard.handleInput("d");
+  assert.deepEqual(actions, [{ kind: "discard", id: 4 }]);
+  } finally { dashboard.dispose(); }
+});
+
 test("result and question cards collapse long answers and keep the text the model reads", async () => {
   const body = Array.from({ length: 20 }, (_, i) => `Paragraph ${i}.`).join("\n\n");
   const collapsed = extension.messageCard(`✓ #4 auth-review · 1m40s\n\n${body}`, "success", false, "ctrl+o to expand", 1, plain).render(80);
@@ -1591,4 +1649,288 @@ test("after a failed retry, the saved run and a follow-up keep the first answer'
     assert.match(history, /UNIQUE-FIRST/);
     assert.match(history, /No actionable findings/);
   } finally { await h.close(); }
+});
+
+test("old finished run folders are pruned; live, interrupted, worktree and recent runs are kept", () => {
+  const root = fixture();
+  const day = 86_400_000;
+  const now = Date.now();
+  const make = (name, record) => {
+    const directory = join(root, name);
+    mkdirSync(directory);
+    if (record) writeFileSync(join(directory, "run.json"), JSON.stringify(record));
+    return directory;
+  };
+  make("old-done", { state: "done", started: now - 40 * day, ended: now - 40 * day });
+  make("old-failed", { state: "failed", started: now - 40 * day });
+  make("recent-done", { state: "done", started: now - 2 * day, ended: now - 2 * day });
+  make("old-interrupted", { state: "interrupted", started: now - 40 * day });
+  make("old-running", { state: "running", started: now - 40 * day });
+  make("old-worktree", { state: "done", ended: now - 40 * day, worktree: { path: "/x" } });
+  const legacy = make("legacy-no-record");
+  utimesSync(legacy, new Date(now - 40 * day), new Date(now - 40 * day));
+  mkdirSync(join(root, ".owners"));
+  assert.equal(extension.pruneRunFolders(root, 30, now), 3, "old-done, old-failed and the legacy folder (aged by mtime)");
+  assert.deepEqual(readdirSync(root).sort(), [".owners", "old-interrupted", "old-running", "old-worktree", "recent-done"]);
+  assert.equal(extension.pruneRunFolders(root, 0, now + 400 * day), 0, "0 keeps everything");
+  const settings = join(root, "settings.json");
+  writeFileSync(settings, JSON.stringify({ keepRunsDays: 7 }));
+  assert.equal(extension.readKeepDays(settings), 7);
+  writeFileSync(settings, JSON.stringify({ keepRunsDays: -1 }));
+  assert.equal(extension.readKeepDays(settings), 30);
+});
+
+/** Makes `directory` a Git repository with shared.txt and carried.txt committed. */
+function gitRepo(directory) {
+  const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@localhost", ...args], { cwd: directory, encoding: "utf8" });
+  git("init", "-q");
+  writeFileSync(join(directory, "shared.txt"), "base\n");
+  writeFileSync(join(directory, "carried.txt"), "committed\n");
+  git("add", ".");
+  git("commit", "-qm", "initial");
+  return git;
+}
+
+test("worktree arguments point parent tools at the worktree", () => {
+  const worktree = { path: "/runs/1/worktree", checkout: "/repo" };
+  const cwd = "/runs/1/worktree/pkg";
+  const args = (tool, input) => extension.worktreeArgs(tool, input, worktree, cwd);
+  assert.deepEqual(args("read", { path: "src/a.ts", offset: 2 }), { path: "/runs/1/worktree/pkg/src/a.ts", offset: 2 });
+  assert.deepEqual(args("edit", { path: "../b.ts" }), { path: "/runs/1/worktree/b.ts" });
+  assert.deepEqual(args("read", { path: "@types/x.d.ts" }), { path: "/runs/1/worktree/pkg/@types/x.d.ts" }, "a leading @ is part of the name");
+  assert.deepEqual(args("write", { path: "/repo/pkg/c.ts", content: "x" }), { path: "/runs/1/worktree/pkg/c.ts", content: "x" });
+  assert.deepEqual(args("write", { path: "/repo" }), { path: "/runs/1/worktree" });
+  assert.deepEqual(args("read", { path: "/repository/d.ts" }), { path: "/repository/d.ts" }, "a sibling of the checkout is outside it");
+  assert.deepEqual(args("read", { path: "/etc/hosts" }), { path: "/etc/hosts" });
+  assert.deepEqual(args("read", { path: "~/notes.md" }), { path: join(homedir(), "notes.md") });
+  assert.deepEqual(args("grep", { pattern: "x" }), { pattern: "x", path: cwd }, "a search with no path searches the worktree");
+  assert.deepEqual(args("bash", { command: "npm test", timeout: 5 }), { command: "cd '/runs/1/worktree/pkg' && {\nnpm test\n}", timeout: 5 });
+  assert.equal(extension.worktreeArgs("bash", { command: "ls" }, worktree, "/tmp/it's here").command, `cd '/tmp/it'\\''s here' && {\nls\n}`);
+  // Everything runs as one group after cd: nothing after `&` or a failed cd reaches the checkout.
+  const sandbox = fixture();
+  const ran = execFileSync("bash", ["-c", extension.worktreeArgs("bash", { command: "sleep 0 & pwd" }, worktree, sandbox).command], { encoding: "utf8" });
+  assert.equal(realpathSync(ran.trim()), realpathSync(sandbox));
+  assert.throws(() => execFileSync("bash", ["-c", extension.worktreeArgs("bash", { command: "echo ran" }, worktree, join(sandbox, "missing")).command], { stdio: "pipe" }));
+  const custom = { path: "relative", query: "q" };
+  assert.equal(args("fixture_mcp", custom), custom, "other tools pass through unchanged");
+  // A symlinked spelling of the checkout still maps into the worktree, and writes outside it are refused.
+  const root = fixture();
+  mkdirSync(join(root, "repo")); mkdirSync(join(root, "tree"));
+  symlinkSync(join(root, "repo"), join(root, "link"));
+  const real = { path: join(root, "tree"), checkout: realpathSync(join(root, "repo")) };
+  assert.equal(extension.worktreeArgs("write", { path: join(root, "link", "f.ts") }, real, real.path).path, join(real.path, "f.ts"));
+  assert.throws(() => extension.assertInWorktree("write", { path: join(root, "elsewhere.ts") }, real), /outside the worktree is not allowed/);
+  symlinkSync(join(root, "repo"), join(root, "tree", "escape"));
+  assert.throws(() => extension.assertInWorktree("edit", { path: join(root, "tree", "escape", "f.ts") }, real), /outside the worktree/);
+  extension.assertInWorktree("write", { path: join(root, "tree", "new", "f.ts") }, real);
+  extension.assertInWorktree("read", { path: "/etc/hosts" }, real);
+});
+
+test("worktree isolation is refused for read-only agents and outside a Git repository", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  try {
+    await assert.rejects(manage(h, { action: "start", name: "reader", purpose: "Read", isolation: "worktree" }), /for writable agents/);
+    await assert.rejects(manage(h, { action: "start", agents: [{ name: "reader", purpose: "Read", isolation: "worktree" }] }), /for writable agents/);
+    await command(h, "--worktree builder: Write a file");
+    assert.match(h.notifications.at(-1).message, /needs a Git repository, and .* is not inside one/);
+    assert.deepEqual(extension.parseStartCommand("--worktree fix: it"), { name: "fix", purpose: "it", pr: false, readOnly: false, isolation: "worktree" });
+    assert.equal(service.requests.length, 0);
+    assert.equal(h.startupMessages.length, 0);
+  } finally { await h.close(); }
+});
+
+test("worktree writers run at once on their own branches, then apply, conflict and discard", async () => {
+  const service = await modelServer("success", { writes: true });
+  const h = commandHarness(service);
+  try {
+    savedSession(h);
+    const git = gitRepo(h.context.cwd);
+    // Uncommitted tracked changes are carried into each worktree; untracked files are not.
+    writeFileSync(join(h.context.cwd, "carried.txt"), "uncommitted\n");
+    writeFileSync(join(h.context.cwd, "untracked.txt"), "local only\n");
+    await command(h, "--worktree alpha: GATE-pair WRITE-alpha");
+    await command(h, "--worktree beta: GATE-pair WRITE-beta");
+    await waitFor(() => service.requests.length === 2);
+    assert.deepEqual((await manage(h, { action: "list" })).map((run) => run.state), ["running", "running"], "both writers are live at once");
+    // Worktree writers leave the single shared-checkout writer slot free.
+    const parentContext = h.parent.extensionRunner.createToolContext("shared", undefined);
+    await assert.rejects(manage(h, { action: "start", agents: [{ name: "a", purpose: "Edit", readOnly: false }, { name: "b", purpose: "Edit", readOnly: false }] }, parentContext), /Only one writable agent without isolation/);
+    const shared = await manage(h, { action: "start", name: "shared", purpose: "GATE-pair inspect", readOnly: false }, parentContext);
+    await assert.rejects(manage(h, { action: "start", name: "another", purpose: "Edit", readOnly: false }, parentContext), /already active/);
+    service.open("pair");
+    await waitFor(() => h.reports.length === 3);
+    assert.equal((await manage(h, { action: "status", id: shared.id })).worktree, undefined);
+    assert.ok(h.parentCalls.includes("write"), "edits go through the parent's checked tools");
+    const [alpha, beta] = [await manage(h, { action: "status", id: 1 }), await manage(h, { action: "status", id: 2 })];
+    assert.deepEqual([alpha.state, beta.state], ["done", "done"]);
+    assert.match(alpha.worktree.branch, /^mini-agents\/1-alpha-[0-9a-f]{6}$/);
+    assert.match(beta.worktree.branch, /^mini-agents\/2-beta-[0-9a-f]{6}$/);
+    const [alphaBranch, betaBranch] = [alpha.worktree.branch, beta.worktree.branch];
+    assert.equal(readFileSync(join(alpha.worktree.path, "carried.txt"), "utf8"), "uncommitted\n");
+    assert.equal(existsSync(join(alpha.worktree.path, "untracked.txt")), false);
+    assert.equal(git("show", `${alphaBranch}:shared.txt`), "alpha\n");
+    assert.equal(git("show", `${betaBranch}:shared.txt`), "beta\n");
+    assert.equal(git("log", "-1", "--format=%s", alphaBranch).trim(), "mini-agent #1: alpha");
+    assert.equal(readFileSync(join(h.context.cwd, "shared.txt"), "utf8"), "base\n", "the launch checkout is untouched");
+    assert.deepEqual(git("diff", "--name-only", `${alpha.worktree.base}..${alphaBranch}`).trim().split("\n"), ["shared.txt"], "carried changes are in the base, not the agent's work");
+    const prompt = JSON.stringify(service.requests.find((request) => JSON.stringify(request).includes("named alpha")));
+    assert.match(prompt, /isolated Git worktree/);
+    assert.match(prompt, /Your worktree: .* on branch mini-agents\/\d-[\w-]+/);
+    assert.match(prompt, /untracked files were not copied/);
+    assert.match(prompt, new RegExp(`Launch directory: ${alpha.worktree.path}`));
+    const report = readFileSync(alpha.reportPath, "utf8");
+    assert.match(report, /branch `mini-agents\/1-alpha-[0-9a-f]{6}` · worktree `.*` · committed \w+ · untracked files were not carried/);
+    assert.match(report, /1 file changed/);
+    assert.match(h.reports.find((item) => item.details.id === 1).content, /Worktree: branch `mini-agents\/\d-[\w-]+` · worktree .* 1 file changed/);
+    const saved = JSON.parse(readFileSync(join(dirname(alpha.reportPath), "run.json"), "utf8"));
+    assert.deepEqual(saved.worktree, alpha.worktree);
+    // Apply and discard wait for the run to settle.
+    await manage(h, { action: "message", id: 1, message: "GATE-follow WRITE-gamma" });
+    await assert.rejects(manage(h, { action: "apply", id: 1 }), /still running/);
+    await assert.rejects(manage(h, { action: "discard", id: 1 }), /still running/);
+    service.open("follow");
+    await waitFor(() => h.reports.length === 4);
+    assert.equal(git("show", `${alphaBranch}:shared.txt`), "gamma\n", "a follow-up continues in the same worktree");
+
+    const applying = manage(h, { action: "apply", id: 1 });
+    await new Promise((resolve) => setImmediate(resolve)); // past the confirmation, into the apply
+    // While it applies, the agent takes no message and no second apply or discard.
+    await assert.rejects(manage(h, { action: "message", id: 1, message: "more" }), /being applied/);
+    await assert.rejects(manage(h, { action: "discard", id: 1 }), /already being applied/);
+    const applied = await applying;
+    assert.deepEqual(applied.applied, { files: ["shared.txt"], conflicts: [] });
+    assert.equal(readFileSync(join(h.context.cwd, "shared.txt"), "utf8"), "gamma\n");
+    assert.equal(readFileSync(join(h.context.cwd, "carried.txt"), "utf8"), "uncommitted\n", "the user's own changes stay");
+    assert.equal(git("log", "--format=%s").trim(), "initial", "apply never commits");
+    await command(h, "apply 2");
+    assert.match(h.notifications.at(-1).message, /Applied #2 beta .*shared\.txt\nConflicts to resolve: shared\.txt/);
+    assert.match(readFileSync(join(h.context.cwd, "shared.txt"), "utf8"), /<<<<<<<[\s\S]*gamma[\s\S]*beta/);
+
+    await manage(h, { action: "discard", id: 1 });
+    assert.equal(existsSync(alpha.worktree.path), false);
+    assert.equal(git("branch", "--list", alphaBranch), "");
+    await assert.rejects(manage(h, { action: "apply", id: 1 }), /worktree was discarded/);
+    await assert.rejects(manage(h, { action: "message", id: 1, message: "more" }), /worktree is gone/);
+    await command(h, "discard 2");
+    assert.equal(existsSync(beta.worktree.path), false);
+    assert.equal(git("branch", "--list", "mini-agents/*"), "");
+  } finally { await h.close(); }
+});
+
+test("a saved worktree writer is restored with its worktree fields", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  let second;
+  try {
+    h.context.sessionManager = core.SessionManager.create(h.context.cwd, fixture());
+    const worktree = { path: join(h.context.cwd, "wt"), branch: "mini-agents/1-saved", base: "abc123", checkout: h.context.cwd };
+    mkdirSync(worktree.path);
+    writeRecord(h, 1, { options: { readOnly: false, isolation: "worktree" }, worktree });
+    second = reloadExtension(h);
+    const status = await second.call({ action: "status", id: 1 });
+    assert.deepEqual(status.worktree, worktree);
+    assert.equal(status.options.isolation, "worktree");
+    await assert.rejects(second.call({ action: "apply", id: 2 }), /Unknown/);
+    await assert.rejects(second.call({ action: "discard", id: 1 }), /no longer a Git worktree|git worktree remove failed|not a git repository/i);
+  } finally { await second?.close(); await h.close(); }
+});
+
+test("apply merges with the user's unstaged edits, leaves the index alone, commits pending work and applies each change once", async () => {
+  const repo = fixture();
+  const git = gitRepo(repo);
+  writeFileSync(join(repo, "shared.txt"), "base\nmore\nlines\n");
+  git("commit", "-qam", "three lines");
+  const worktree = await extension.createWorktree(repo, fixture(), 1, "merge");
+  // The user edits line 1 (unstaged) after launch; the agent edits line 3 and leaves it uncommitted, as after a crash.
+  writeFileSync(join(repo, "shared.txt"), "USER\nmore\nlines\n");
+  writeFileSync(join(worktree.path, "shared.txt"), "base\nmore\nAGENT\n");
+  writeFileSync(join(worktree.path, "tool.sh"), "#!/bin/sh\n");
+  execFileSync("chmod", ["+x", join(worktree.path, "tool.sh")]);
+  assert.equal(await extension.hasUnappliedWork(worktree), true, "uncommitted work counts as unapplied");
+  await extension.commitWorktree(worktree, "pending");
+  const first = await extension.applyWorktree(worktree);
+  assert.deepEqual(first.conflicts, []);
+  assert.equal(readFileSync(join(repo, "shared.txt"), "utf8"), "USER\nmore\nAGENT\n");
+  assert.ok(statSync(join(repo, "tool.sh")).mode & 0o100, "the executable bit comes through");
+  assert.equal(git("diff", "--cached", "--name-only"), "", "the user's index is untouched");
+  worktree.applied = first.applied;
+  assert.equal(await extension.hasUnappliedWork(worktree), false);
+  // A follow-up adds more; the next apply brings only that.
+  writeFileSync(join(worktree.path, "later.txt"), "later\n");
+  await extension.commitWorktree(worktree, "follow-up");
+  const second = await extension.applyWorktree(worktree);
+  assert.deepEqual([second.files, second.conflicts], [["later.txt"], []]);
+});
+
+test("a worktree commit refuses a worktree that moved to another branch, and a failed setup leaves nothing behind", async () => {
+  const repo = fixture();
+  const git = gitRepo(repo);
+  const worktree = await extension.createWorktree(repo, fixture(), 1, "moved");
+  execFileSync("git", ["switch", "-q", "-c", "elsewhere"], { cwd: worktree.path });
+  writeFileSync(join(worktree.path, "x.txt"), "x\n");
+  await assert.rejects(extension.commitWorktree(worktree, "x"), /not its branch/);
+  // Launching from a folder Git doesn't track: the worktree has no copy of it, so nothing is created.
+  mkdirSync(join(repo, "untracked"));
+  const before = git("branch", "--list", "mini-agents/*");
+  await assert.rejects(extension.createWorktree(join(repo, "untracked"), fixture(), 2, "lost"), /not tracked by Git/);
+  assert.equal(git("branch", "--list", "mini-agents/*"), before, "no orphan branch");
+  assert.equal(git("worktree", "list").trim().split("\n").length, 2, "no orphan worktree");
+});
+
+test("discard never deletes a branch that someone recreated after the worktree went away", async () => {
+  const repo = fixture();
+  const git = gitRepo(repo);
+  const worktree = await extension.createWorktree(repo, fixture(), 1, "gone");
+  git("worktree", "remove", "--force", worktree.path);
+  git("branch", "-D", worktree.branch);
+  git("branch", worktree.branch);
+  assert.deepEqual(await extension.discardWorktree(worktree), { branchDeleted: false });
+  assert.match(git("branch", "--list", worktree.branch), /gone/, "the recreated branch stays");
+});
+
+test("run folders with a worktree are never pruned, and finished worktree runs stay listed", () => {
+  const root = fixture();
+  const old = join(root, "no-record");
+  mkdirSync(join(old, "worktree"), { recursive: true });
+  utimesSync(old, new Date(0), new Date(0));
+  assert.equal(extension.pruneRunFolders(root, 1), 0);
+  const runs = new Map(Array.from({ length: 3 }, (_, i) => [i + 1, { id: i + 1, ended: i, job: { state: "done" }, resources: i === 0 ? { worktree: {} } : {} }]));
+  assert.deepEqual(extension.pruneRuns(runs, 1).sort(), [2]);
+  assert.ok(runs.has(1), "the oldest run has a worktree, so it stays");
+});
+
+test("a second apply can change a file the first apply created", async () => {
+  const repo = fixture();
+  gitRepo(repo);
+  const worktree = await extension.createWorktree(repo, fixture(), 1, "grow");
+  writeFileSync(join(worktree.path, "new.txt"), "one\n");
+  await extension.commitWorktree(worktree, "add");
+  worktree.applied = (await extension.applyWorktree(worktree)).applied;
+  assert.equal(readFileSync(join(repo, "new.txt"), "utf8"), "one\n");
+  writeFileSync(join(worktree.path, "new.txt"), "one\ntwo\n");
+  await extension.commitWorktree(worktree, "grow");
+  const second = await extension.applyWorktree(worktree);
+  assert.deepEqual(second.conflicts, []);
+  assert.equal(readFileSync(join(repo, "new.txt"), "utf8"), "one\ntwo\n");
+});
+
+test("apply leaves a file you deleted deleted, follows dangling symlinks when containing writes, and works without the worktree folder", async () => {
+  const repo = fixture();
+  const git = gitRepo(repo);
+  const worktree = await extension.createWorktree(repo, fixture(), 1, "edges");
+  writeFileSync(join(worktree.path, "shared.txt"), "agent\n");
+  writeFileSync(join(worktree.path, "added.txt"), "new\n");
+  await extension.commitWorktree(worktree, "edits");
+  rmSync(join(repo, "shared.txt"));
+  // The worktree folder is gone, but the branch still has the committed work.
+  git("worktree", "remove", "--force", worktree.path);
+  const result = await extension.applyWorktree(worktree);
+  assert.deepEqual(result.conflicts, ["shared.txt"]);
+  assert.equal(existsSync(join(repo, "shared.txt")), false, "your deletion stands");
+  assert.equal(readFileSync(join(repo, "added.txt"), "utf8"), "new\n");
+  // A symlink in the worktree pointing at a file not yet created in the checkout: a write through it is refused.
+  const tree = fixture();
+  symlinkSync(join(repo, "src", "new.ts"), join(tree, "evil"));
+  assert.throws(() => extension.assertInWorktree("write", { path: join(tree, "evil") }, { path: tree }), /outside the worktree/);
 });

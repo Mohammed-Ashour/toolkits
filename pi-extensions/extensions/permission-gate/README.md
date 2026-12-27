@@ -30,6 +30,8 @@ Checks every `bash`, `write`, `edit`, `read`, `grep`, `find`, and `ls` call befo
 - writes to shell startup files, `~/.gitconfig`, LaunchAgents, `~/.pi/agent` config, this gate itself, or `<project>/.pi`
 - publishing (`npm publish`, `cargo publish`, …), `terraform destroy`/`apply -auto-approve`, `kubectl delete`, cloud `delete` commands, Jira and Confluence writes through `acli` (create, edit, transition, assign, comment, delete; reads such as `view`, `search` and `list` run), destructive SQL, Docker volume removal, `sudo`
 
+The project is the Git checkout you started in plus the repository's other worktrees (`git worktree list`), such as mini-agents' parallel writers. The sandbox can write to all of them, and a worktree added mid-session counts from the next tool call.
+
 **Never asks in safe mode:** builds, tests, installs, edits, `rm -rf node_modules dist`, `find . -delete`, plain `git push`, commits with `$(...)` or backticks in the message, `docker exec`, `source .venv/bin/activate`, `curl … | jq`.
 
 When a prompt appears, **Allow "<rule>" for this session** stops that kind of prompt for the rest of the session.

@@ -12,6 +12,10 @@
  *
  * Prints one JSON object: wall time, per-agent startup (launch to first model request) and total
  * time, model requests and their sizes, widget updates and renders, and main-thread event-loop lag.
+ * identicalPrefixChars is how many leading characters of the first request (system prompt, then the first
+ * user message) the first two agents have in common: what a provider's prompt cache could reuse.
+ * uncachedRequestBytes estimates what a prefix cache could not serve: each agent's growth over its
+ * previous request, and its first request less what an earlier agent already sent.
  */
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -62,6 +66,7 @@ if (!process.env.REPO) for (let file = 0; file < 4; file++) {
     `export function f${file}_${line}(value: number): number { return value * ${line} + ${file}; }`).join("\n"));
 }
 
+const textOf = (message) => typeof message?.content === "string" ? message.content : (message?.content ?? []).map((part) => part.text ?? "").join("");
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const requests = [];
 const firstRequest = new Map();
@@ -73,7 +78,8 @@ const server = createServer(async (request, response) => {
   if (!firstRequest.has(agent)) firstRequest.set(agent, performance.now());
   const turn = parsed.messages.filter((message) => message.role === "tool").length;
   requests.push({ agent, bytes: body.length, system: JSON.stringify(parsed.messages.find((m) => m.role === "system")?.content ?? "").length,
-    tools: parsed.tools?.length ?? 0, turn });
+    tools: parsed.tools?.length ?? 0, turn,
+    first: turn === 0 ? `${textOf(parsed.messages.find((m) => m.role === "system"))}\n${textOf(parsed.messages.find((m) => m.role === "user"))}` : undefined });
   await sleep(LATENCY_MS);
   response.writeHead(200, { "Content-Type": "text/event-stream" });
   const chunk = (delta, finish_reason = null, usage) => `data: ${JSON.stringify({
@@ -223,7 +229,8 @@ const LIVE_PURPOSES = [
 ];
 const purpose = (i) => LIVE ? LIVE_PURPOSES[i % LIVE_PURPOSES.length] : `Review module${i % 4}.ts for defects`;
 const launched = await call({ action: "start", agents: Array.from({ length: AGENTS }, (_, i) => ({ name: `bench-${i + 1}`, purpose: purpose(i), readOnly: true, ...(LIVE ? { model: LIVE } : {}),
-  ...(process.env.AGENT_THINKING ? { thinking: process.env.AGENT_THINKING } : {}) })) });
+  ...(process.env.AGENT_THINKING ? { thinking: process.env.AGENT_THINKING } : {}) })),
+});
 const ids = launched.map((run) => run.id);
 const result = await call({ action: "wait", ids, timeoutSeconds: 1800 });
 const wall = performance.now() - started;
@@ -244,6 +251,11 @@ const logStats = existsSync(runsDir) ? readdirSync(runsDir).map((dir) => {
 }) : [];
 const byAgent = Object.groupBy(requests, (r) => r.agent);
 const firstBytes = requests.filter((r) => r.turn === 0);
+const [one, two] = Object.values(byAgent).map((list) => list.find((r) => r.turn === 0)?.first ?? "");
+let identicalPrefix = 0;
+while (two && identicalPrefix < one.length && one[identicalPrefix] === two[identicalPrefix]) identicalPrefix++;
+const uncached = Object.values(byAgent).reduce((sum, list, agent) => sum + list.reduce((own, r, i) =>
+  own + (i ? r.bytes - list[i - 1].bytes : agent ? r.bytes - identicalPrefix : r.bytes), 0), 0);
 const out = {
   config: LIVE ? { model: LIVE, AGENTS, thinking: process.env.AGENT_THINKING || process.env.THINKING || "off", skills: skills.length }
     : { AGENTS, TURNS, DELTAS, DELTA_MS, LATENCY_MS, skills: skills.length },
@@ -255,7 +267,8 @@ const out = {
   requests: requests.length, requestsPerAgent: Object.values(byAgent).map((list) => list.length),
   firstRequestBytes: Math.round(firstBytes.reduce((s, r) => s + r.bytes, 0) / Math.max(1, firstBytes.length)),
   systemPromptChars: firstBytes[0]?.system, toolsOffered: firstBytes[0]?.tools,
-  totalRequestBytes: requests.reduce((s, r) => s + r.bytes, 0),
+  firstPromptChars: one?.length, identicalPrefixChars: identicalPrefix,
+  totalRequestBytes: requests.reduce((s, r) => s + r.bytes, 0), uncachedRequestBytes: uncached,
   widgetSets, widgetRenders, widgetRenderMs: Math.round(renderMs),
   ...(process.env.TUI ? { frames, framesPerSecond: +(frames / (wall / 1000)).toFixed(1), frameMs: Math.round(frameMs), terminalKB: Math.round(terminalBytes / 1024), fullRedraws: tui.fullRedraws } : {}),
   cpuMs: Math.round((cpu.user + cpu.system) / 1000),

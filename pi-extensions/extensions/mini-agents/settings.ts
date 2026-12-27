@@ -33,3 +33,12 @@ export function readSettings(path: string): ModelSettings {
     return parseSettings(undefined);
   }
 }
+/** Days a finished run's folder is kept, from the settings key `keepRunsDays`. 0 keeps them forever; default 30. */
+export function readKeepDays(path: string): number {
+  try {
+    const value: unknown = existsSync(path) ? Reflect.get(JSON.parse(readFileSync(path, "utf8")), "keepRunsDays") : undefined;
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 30;
+  } catch {
+    return 30;
+  }
+}

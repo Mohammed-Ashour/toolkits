@@ -9,7 +9,7 @@ import {
   type AgentView, type Job, type Paint,
 } from "./text.ts";
 
-export type DashboardAction = { kind: "log" | "message" | "reply" | "stop"; id: number } | { kind: "stopAll" };
+export type DashboardAction = { kind: "log" | "message" | "reply" | "stop" | "apply" | "discard"; id: number } | { kind: "stopAll" };
 
 /** What the dashboard's detail pane shows for the selected agent, beyond its row. */
 export interface AgentDetail {
@@ -20,14 +20,17 @@ export interface AgentDetail {
   stats: string;
   /** The newest log lines while live, the answer once finished, or the reason it stopped. */
   recent: string[];
+  /** Branch of a worktree writer's worktree, until it is discarded. */
+  worktree?: string;
 }
 
-/** Footer keys for the selected row. `r` appears only with a pending question; `s` only while the agent is live. */
-function dashboardHint(row: AgentView | undefined): string {
+/** Footer keys for the selected row. `r` appears only with a pending question, `s` only while the agent is live, `a` and `d` only with a worktree. */
+function dashboardHint(row: AgentView | undefined, detail: AgentDetail | undefined): string {
   return [
     "↑↓ select", "Enter log", row?.state === "interrupted" ? "m resume" : "m message",
     ...(row?.question ? ["r reply"] : []),
     ...(row && isLive(row.state) ? ["s stop"] : []),
+    ...(detail?.worktree ? ["a apply · d discard"] : []),
     "x stop active", "Esc close",
   ].join(" · ");
 }
@@ -50,6 +53,7 @@ export function detailLines(view: AgentView, detail: AgentDetail | undefined, wi
   ];
   if (!detail) return lines.map((line) => truncateToWidth(line, width));
   lines.push(paint("muted", `context ${detail.context} · skills ${detail.skills.length ? detail.skills.join(", ") : "none"}`));
+  if (detail.worktree) lines.push(paint("muted", `worktree ${detail.worktree}`));
   lines.push(...wrap(detail.purpose, "text", 3));
   lines.push(paint("muted", `${detail.stats}${cost ? ` · ${cost}` : ""}`));
   const label = view.question ? "question" : isLive(view.state) ? "latest" : view.state === "done" ? "answer" : "reason";
@@ -95,12 +99,13 @@ export function createDashboard(options: {
       const tokens = list.reduce((sum, row) => sum + row.tokens, 0);
       const cost = formatCost(list.reduce((sum, row) => sum + row.cost, 0));
       const header = `${paint("accent", "Mini-agents")} ${paint("muted", `· ${active} active · ${list.length} total${tokens > 0 ? ` · ${tokenLabel(tokens)}` : ""}${cost ? ` · ${cost}` : ""}`)}`;
-      const footer = notice ? paint("warning", notice) : paint("muted", dashboardHint(run));
+      const detail = run && options.detail(run.id);
+      const footer = notice ? paint("warning", notice) : paint("muted", dashboardHint(run, detail));
       if (!run) return [header, paint("muted", "No mini-agents yet. Start one with /mini-agents name: purpose, or ask the main agent."), footer].map((line) => truncateToWidth(line, width));
       const wide = width >= 100;
       const listWidth = wide ? Math.min(56, Math.floor(width * 0.45)) : width;
       const paneWidth = wide ? width - listWidth - 3 : width;
-      const pane = detailLines(run, options.detail(run.id), paneWidth, paint);
+      const pane = detailLines(run, detail, paneWidth, paint);
       const view = Math.max(3, wide ? height() : height() - pane.length - 1);
       const start = Math.min(Math.max(0, index - Math.floor(view / 2)), Math.max(0, list.length - view));
       const body = list.slice(start, start + view).map((row, offset) =>
@@ -125,6 +130,10 @@ export function createDashboard(options: {
       else if (data === "r") {
         if (run.question) finish({ kind: "reply", id: run.id });
         else notice = `#${run.id} has no question waiting.`;
+      }
+      else if (data === "a" || data === "d") {
+        if (options.detail(run.id)?.worktree) finish({ kind: data === "a" ? "apply" : "discard", id: run.id });
+        else notice = `#${run.id} has no worktree.`;
       }
       else if (data === "s") {
         if (isLive(run.state)) finish({ kind: "stop", id: run.id });
