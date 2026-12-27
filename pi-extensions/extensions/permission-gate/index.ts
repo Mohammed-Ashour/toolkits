@@ -21,9 +21,9 @@
  */
 
 import { execFile, execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
 	createBashToolDefinition,
 	getAgentDir,
@@ -199,6 +199,25 @@ function gitTopLevel(cwd: string): string | undefined {
 	}
 }
 
+/**
+ * The repository's other checkouts (`git worktree list`), and the folder whose change time says the list
+ * changed. Worktrees of the same repository, such as mini-agents' parallel writers, count as the project.
+ */
+function gitWorktrees(cwd: string): { paths: string[]; marker?: string } {
+	try {
+		const run = (args: string[]) => execFileSync("git", args, { cwd, timeout: 2000, encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] });
+		const paths = run(["worktree", "list", "--porcelain"]).split("\n").filter((line) => line.startsWith("worktree ")).map((line) => line.slice(9));
+		return { paths, marker: join(resolve(cwd, run(["rev-parse", "--git-common-dir"]).trim()), "worktrees") };
+	} catch {
+		return { paths: [] };
+	}
+}
+
+/** Change time of a folder, or 0 when it doesn't exist. */
+function changedAt(path: string | undefined): number {
+	try { return path ? statSync(path).mtimeMs : 0; } catch { return 0; }
+}
+
 /** True when the paths have uncommitted or untracked changes; undefined when unknown. */
 function hasChanges(cwd: string, paths: string[]): Promise<boolean | undefined> {
 	return new Promise((resolvePromise) => {
@@ -233,6 +252,9 @@ export default function permissionGate(pi: ExtensionAPI) {
 	let mode: PermissionMode = config.mode;
 	let policy: Policy | undefined;
 	let policyCwd: string | undefined;
+	/** Where the repository lists its worktrees, and when that list last changed, so a new worktree rebuilds the policy. */
+	let worktreeMarker: string | undefined;
+	let worktreeStamp = 0;
 	let sandboxOn = false;
 	let profilePath: string | undefined;
 
@@ -248,9 +270,12 @@ export default function permissionGate(pi: ExtensionAPI) {
 
 	function buildPolicy(cwd: string): Policy {
 		const top = gitTopLevel(cwd);
+		const worktrees = top ? gitWorktrees(cwd) : { paths: [] };
+		worktreeMarker = worktrees.marker;
+		worktreeStamp = changedAt(worktreeMarker);
 		policy = createPolicy({
 			cwd,
-			projectRoots: top ? [top] : [],
+			projectRoots: top ? [top, ...worktrees.paths] : [],
 			extraSecretPaths: config.extraSecretPaths,
 			extraWriteProtectedPaths: config.extraWriteProtectedPaths,
 			extraReadOnlyCommands: config.extraReadOnlyCommands,
@@ -265,7 +290,7 @@ export default function permissionGate(pi: ExtensionAPI) {
 	}
 
 	function currentPolicy(cwd: string): Policy {
-		return policy && policyCwd === cwd ? policy : buildPolicy(cwd);
+		return policy && policyCwd === cwd && changedAt(worktreeMarker) === worktreeStamp ? policy : buildPolicy(cwd);
 	}
 
 	function updateStatus(ctx: ExtensionContext) {

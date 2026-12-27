@@ -74,11 +74,19 @@ export function registerAgentTool(pi: ExtensionAPI, m: Manager): void {
           result = { outcome, agents: ids.map((id) => { const run = m.runs.get(id); return run ? m.briefView(run) : { id, state: "unknown" }; }) };
         }
       } else if (params.action === "list") result = [...m.runs.values()].map(m.summary);
-      else if (params.action === "apply") { const run = m.find(params.id); result = { ...m.summary(run), applied: await m.apply(run) }; }
+      else if (params.action === "apply") {
+        const run = m.find(params.id);
+        // Applying writes into the user's checkout outside the permission gate, so the user confirms it.
+        if (ctx.mode !== "tui" || !await ctx.ui.confirm(`Apply #${run.id} ${run.job.name}?`, "The main agent asks to bring this agent's branch into your checkout as uncommitted changes.")) {
+          throw new Error("The user did not confirm the apply. Nothing was changed.");
+        }
+        result = { ...m.summary(run), applied: await m.apply(run) };
+      }
       else if (params.action === "discard") {
         const run = m.find(params.id);
         // Deleting a branch is the user's call: the model's request is confirmed in the terminal UI.
-        if (ctx.mode !== "tui" || !await ctx.ui.confirm(`Discard #${run.id} ${run.job.name}?`, "The main agent asks to remove its worktree and delete its branch, with any work not applied.")) {
+        const warning = await m.unapplied(run) ? " It holds work that was never applied." : "";
+        if (ctx.mode !== "tui" || !await ctx.ui.confirm(`Discard #${run.id} ${run.job.name}?`, `The main agent asks to remove its worktree and delete its branch.${warning}`)) {
           throw new Error("The user did not confirm the discard. The worktree and branch were kept.");
         }
         const { branchDeleted } = await m.discard(run);

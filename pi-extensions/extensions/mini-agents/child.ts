@@ -15,7 +15,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { readGithubData, readPrFile, type PrSnapshot } from "./github.ts";
 import type { ContextLevel } from "./context.ts";
-import { assertInWorktree, worktreeArgs, worktreeCwd, type Worktree } from "./worktree.ts";
+import { assertInWorktree, WORKTREE_TOOLS, worktreeArgs, worktreeCwd, type Worktree } from "./worktree.ts";
 import { activityFor, addLog, addUsage, contentText, describeArgs, ICON, progressText, type AgentOptions, type Job, type ThinkingLevel } from "./text.ts";
 
 type Settings = ReturnType<ExtensionAPI["getSettings"]>;
@@ -286,9 +286,10 @@ export async function runJob(
         assertInWorktree(name, moved, worktree);
         return moved;
       } : undefined;
+      // A worktree writer gets only the parent tools that can be pointed at its worktree.
       const parentTools = writable ? createParentTools(resources.parent!, signal, options.tools, rewrite)
         .filter((tool) => !helpers.some((helper) => helper.name === tool.name)
-          && !(options.web && WEB_TOOLS.includes(tool.name))) : [];
+          && !(options.web && WEB_TOOLS.includes(tool.name)) && (!worktree || WORKTREE_TOOLS.has(tool.name))) : [];
       // A saved conversation resumes; otherwise a saved run keeps its conversation in its folder.
       const sessionManager = resources.sessionFile && existsSync(resources.sessionFile) ? SessionManager.open(resources.sessionFile)
         : resources.directory && resources.saveConversation ? SessionManager.create(cwd, resources.directory) : SessionManager.inMemory(cwd);

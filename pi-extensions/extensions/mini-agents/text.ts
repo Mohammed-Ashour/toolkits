@@ -257,12 +257,13 @@ export function widgetLines(live: AgentView[], width: number, cap: number, paint
   return [...header, ...shown].slice(0, Math.max(1, cap)).map((line) => truncateToWidth(line, width));
 }
 
-/** Keep the newest `limit` finished runs and drop the rest. Live runs and runs with a pending question are never dropped. */
-export function pruneRuns<T extends { id: number; ended?: number; job: { state: State; question?: unknown } }>(
+/** Keep the newest `limit` finished runs and drop the rest. Live runs, runs with a pending question and runs with a worktree are never dropped. */
+export function pruneRuns<T extends { id: number; ended?: number; job: { state: State; question?: unknown }; resources?: { worktree?: unknown } }>(
   runs: Map<number, T>, limit = FINISHED_LIMIT,
 ): number[] {
+  // A run with a worktree stays reachable until it is applied or discarded.
   const finished = [...runs.values()]
-    .filter((run) => !isLive(run.job.state) && !run.job.question)
+    .filter((run) => !isLive(run.job.state) && !run.job.question && !run.resources?.worktree)
     .sort((a, b) => (b.ended ?? 0) - (a.ended ?? 0));
   const dropped = finished.slice(limit).map((run) => run.id);
   for (const id of dropped) runs.delete(id);

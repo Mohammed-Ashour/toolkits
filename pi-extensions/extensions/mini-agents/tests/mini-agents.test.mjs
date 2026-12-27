@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { getEventListeners } from "node:events";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, mock, test } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -1696,17 +1696,34 @@ test("worktree arguments point parent tools at the worktree", () => {
   const cwd = "/runs/1/worktree/pkg";
   const args = (tool, input) => extension.worktreeArgs(tool, input, worktree, cwd);
   assert.deepEqual(args("read", { path: "src/a.ts", offset: 2 }), { path: "/runs/1/worktree/pkg/src/a.ts", offset: 2 });
-  assert.deepEqual(args("edit", { path: "@../b.ts" }), { path: "/runs/1/worktree/b.ts" });
+  assert.deepEqual(args("edit", { path: "../b.ts" }), { path: "/runs/1/worktree/b.ts" });
+  assert.deepEqual(args("read", { path: "@types/x.d.ts" }), { path: "/runs/1/worktree/pkg/@types/x.d.ts" }, "a leading @ is part of the name");
   assert.deepEqual(args("write", { path: "/repo/pkg/c.ts", content: "x" }), { path: "/runs/1/worktree/pkg/c.ts", content: "x" });
   assert.deepEqual(args("write", { path: "/repo" }), { path: "/runs/1/worktree" });
   assert.deepEqual(args("read", { path: "/repository/d.ts" }), { path: "/repository/d.ts" }, "a sibling of the checkout is outside it");
   assert.deepEqual(args("read", { path: "/etc/hosts" }), { path: "/etc/hosts" });
-  assert.deepEqual(args("read", { path: "~/notes.md" }), { path: "~/notes.md" });
+  assert.deepEqual(args("read", { path: "~/notes.md" }), { path: join(homedir(), "notes.md") });
   assert.deepEqual(args("grep", { pattern: "x" }), { pattern: "x", path: cwd }, "a search with no path searches the worktree");
-  assert.deepEqual(args("bash", { command: "npm test", timeout: 5 }), { command: "cd '/runs/1/worktree/pkg' && npm test", timeout: 5 });
-  assert.equal(extension.worktreeArgs("bash", { command: "ls" }, worktree, "/tmp/it's here").command, `cd '/tmp/it'\\''s here' && ls`);
+  assert.deepEqual(args("bash", { command: "npm test", timeout: 5 }), { command: "cd '/runs/1/worktree/pkg' && {\nnpm test\n}", timeout: 5 });
+  assert.equal(extension.worktreeArgs("bash", { command: "ls" }, worktree, "/tmp/it's here").command, `cd '/tmp/it'\\''s here' && {\nls\n}`);
+  // Everything runs as one group after cd: nothing after `&` or a failed cd reaches the checkout.
+  const sandbox = fixture();
+  const ran = execFileSync("bash", ["-c", extension.worktreeArgs("bash", { command: "sleep 0 & pwd" }, worktree, sandbox).command], { encoding: "utf8" });
+  assert.equal(realpathSync(ran.trim()), realpathSync(sandbox));
+  assert.throws(() => execFileSync("bash", ["-c", extension.worktreeArgs("bash", { command: "echo ran" }, worktree, join(sandbox, "missing")).command], { stdio: "pipe" }));
   const custom = { path: "relative", query: "q" };
   assert.equal(args("fixture_mcp", custom), custom, "other tools pass through unchanged");
+  // A symlinked spelling of the checkout still maps into the worktree, and writes outside it are refused.
+  const root = fixture();
+  mkdirSync(join(root, "repo")); mkdirSync(join(root, "tree"));
+  symlinkSync(join(root, "repo"), join(root, "link"));
+  const real = { path: join(root, "tree"), checkout: realpathSync(join(root, "repo")) };
+  assert.equal(extension.worktreeArgs("write", { path: join(root, "link", "f.ts") }, real, real.path).path, join(real.path, "f.ts"));
+  assert.throws(() => extension.assertInWorktree("write", { path: join(root, "elsewhere.ts") }, real), /outside the worktree is not allowed/);
+  symlinkSync(join(root, "repo"), join(root, "tree", "escape"));
+  assert.throws(() => extension.assertInWorktree("edit", { path: join(root, "tree", "escape", "f.ts") }, real), /outside the worktree/);
+  extension.assertInWorktree("write", { path: join(root, "tree", "new", "f.ts") }, real);
+  extension.assertInWorktree("read", { path: "/etc/hosts" }, real);
 });
 
 test("worktree isolation is refused for read-only agents and outside a Git repository", async () => {
@@ -1812,4 +1829,68 @@ test("a saved worktree writer is restored with its worktree fields", async () =>
     await assert.rejects(second.call({ action: "apply", id: 2 }), /Unknown/);
     await assert.rejects(second.call({ action: "discard", id: 1 }), /no longer a Git worktree|git worktree remove failed|not a git repository/i);
   } finally { await second?.close(); await h.close(); }
+});
+
+test("apply merges with the user's unstaged edits, leaves the index alone, commits pending work and applies each change once", async () => {
+  const repo = fixture();
+  const git = gitRepo(repo);
+  writeFileSync(join(repo, "shared.txt"), "base\nmore\nlines\n");
+  git("commit", "-qam", "three lines");
+  const worktree = await extension.createWorktree(repo, fixture(), 1, "merge");
+  // The user edits line 1 (unstaged) after launch; the agent edits line 3 and leaves it uncommitted, as after a crash.
+  writeFileSync(join(repo, "shared.txt"), "USER\nmore\nlines\n");
+  writeFileSync(join(worktree.path, "shared.txt"), "base\nmore\nAGENT\n");
+  writeFileSync(join(worktree.path, "tool.sh"), "#!/bin/sh\n");
+  execFileSync("chmod", ["+x", join(worktree.path, "tool.sh")]);
+  assert.equal(await extension.hasUnappliedWork(worktree), true, "uncommitted work counts as unapplied");
+  await extension.commitWorktree(worktree, "pending");
+  const first = await extension.applyWorktree(worktree);
+  assert.deepEqual(first.conflicts, []);
+  assert.equal(readFileSync(join(repo, "shared.txt"), "utf8"), "USER\nmore\nAGENT\n");
+  assert.ok(statSync(join(repo, "tool.sh")).mode & 0o100, "the executable bit comes through");
+  assert.equal(git("diff", "--cached", "--name-only"), "", "the user's index is untouched");
+  worktree.applied = first.applied;
+  assert.equal(await extension.hasUnappliedWork(worktree), false);
+  // A follow-up adds more; the next apply brings only that.
+  writeFileSync(join(worktree.path, "later.txt"), "later\n");
+  await extension.commitWorktree(worktree, "follow-up");
+  const second = await extension.applyWorktree(worktree);
+  assert.deepEqual([second.files, second.conflicts], [["later.txt"], []]);
+});
+
+test("a worktree commit refuses a worktree that moved to another branch, and a failed setup leaves nothing behind", async () => {
+  const repo = fixture();
+  const git = gitRepo(repo);
+  const worktree = await extension.createWorktree(repo, fixture(), 1, "moved");
+  execFileSync("git", ["switch", "-q", "-c", "elsewhere"], { cwd: worktree.path });
+  writeFileSync(join(worktree.path, "x.txt"), "x\n");
+  await assert.rejects(extension.commitWorktree(worktree, "x"), /not its branch/);
+  // Launching from a folder Git doesn't track: the worktree has no copy of it, so nothing is created.
+  mkdirSync(join(repo, "untracked"));
+  const before = git("branch", "--list", "mini-agents/*");
+  await assert.rejects(extension.createWorktree(join(repo, "untracked"), fixture(), 2, "lost"), /not tracked by Git/);
+  assert.equal(git("branch", "--list", "mini-agents/*"), before, "no orphan branch");
+  assert.equal(git("worktree", "list").trim().split("\n").length, 2, "no orphan worktree");
+});
+
+test("discard never deletes a branch that someone recreated after the worktree went away", async () => {
+  const repo = fixture();
+  const git = gitRepo(repo);
+  const worktree = await extension.createWorktree(repo, fixture(), 1, "gone");
+  git("worktree", "remove", "--force", worktree.path);
+  git("branch", "-D", worktree.branch);
+  git("branch", worktree.branch);
+  assert.deepEqual(await extension.discardWorktree(worktree), { branchDeleted: false });
+  assert.match(git("branch", "--list", worktree.branch), /gone/, "the recreated branch stays");
+});
+
+test("run folders with a worktree are never pruned, and finished worktree runs stay listed", () => {
+  const root = fixture();
+  const old = join(root, "no-record");
+  mkdirSync(join(old, "worktree"), { recursive: true });
+  utimesSync(old, new Date(0), new Date(0));
+  assert.equal(extension.pruneRunFolders(root, 1), 0);
+  const runs = new Map(Array.from({ length: 3 }, (_, i) => [i + 1, { id: i + 1, ended: i, job: { state: "done" }, resources: i === 0 ? { worktree: {} } : {} }]));
+  assert.deepEqual(extension.pruneRuns(runs, 1).sort(), [2]);
+  assert.ok(runs.has(1), "the oldest run has a worktree, so it stays");
 });

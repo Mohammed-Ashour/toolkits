@@ -121,6 +121,8 @@ export interface Manager {
   apply(run: Run): Promise<{ files: string[]; conflicts: string[] }>;
   /** Removes a settled run's worktree and deletes its branch. */
   discard(run: Run): Promise<{ branchDeleted: boolean }>;
+  /** True when a run's worktree holds work not applied yet. */
+  unapplied(run: Run): Promise<boolean>;
   summary(run: Run): Record<string, unknown>;
   briefView(run: Run): Record<string, unknown>;
   answerOf(run: Run): string | undefined;

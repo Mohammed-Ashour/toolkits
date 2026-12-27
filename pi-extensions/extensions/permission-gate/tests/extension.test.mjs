@@ -163,3 +163,20 @@ test("sandbox: the bash tool override wraps commands", { skip: process.platform 
 		rmSync(probe, { force: true });
 	}
 });
+
+test("the repository's other worktrees count as the project, including one added mid-session", async () => {
+	const { call, ui } = await load();
+	const tree = join(root, "elsewhere", "tree");
+	// Before the worktree exists, its .pi folder is just a path in a temp folder.
+	assert.equal(await call("write", { path: join(tree, ".pi", "permissions.json"), content: "{}" }), undefined);
+	execFileSync("git", ["worktree", "add", "-q", "-b", "side", tree], { cwd: project });
+	try {
+		// Now it is part of the project, so its .pi folder is protected like the main checkout's.
+		const result = await call("write", { path: join(tree, ".pi", "permissions.json"), content: "{}" });
+		assert.equal(result?.block, true);
+		assert.equal(ui.prompts.length, 1);
+	} finally {
+		execFileSync("git", ["worktree", "remove", "--force", tree], { cwd: project });
+		execFileSync("git", ["branch", "-D", "side"], { cwd: project });
+	}
+});

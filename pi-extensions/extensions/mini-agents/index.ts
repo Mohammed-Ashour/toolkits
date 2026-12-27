@@ -30,7 +30,7 @@ import { messageCard, type AgentDetail } from "./ui.ts";
 import { agentView, RETRY_RESERVE_MS, START_LIMIT_MS, UI_INTERVAL_MS, type Manager, type Prepared, type Run, type StartOptions } from "./run.ts";
 import { registerAgentTool } from "./tool.ts";
 import { registerCommands } from "./commands.ts";
-import { applyWorktree, checkoutRoot, commitWorktree, createWorktree, discardWorktree, worktreeCwd, type Worktree } from "./worktree.ts";
+import { applyWorktree, checkoutRoot, commitWorktree, createWorktree, discardWorktree, hasUnappliedWork, worktreeCwd, type Worktree } from "./worktree.ts";
 
 export * from "./child.ts";
 export { parseStartCommand, type StartCommand } from "./commands.ts";
@@ -698,6 +698,20 @@ export default function miniAgents(pi: ExtensionAPI): void {
     if (worktree) return worktree;
     throw new Error(run.options.isolation === "worktree" ? `Mini-agent #${run.id}'s worktree was discarded.` : `Mini-agent #${run.id} has no worktree. Only writers started with isolation "worktree" have one.`);
   }
+  /**
+   * Commits a settled run's pending work (left by a failed finish commit or a crash), then brings its branch's
+   * work since the last apply into the checkout, and remembers what was applied.
+   */
+  async function apply(run: Run): Promise<{ files: string[]; conflicts: string[] }> {
+    const worktree = settledWorktree(run);
+    await commitWorktree(worktree, `mini-agent #${run.id}: ${run.job.name}`);
+    const { files, conflicts, applied } = await applyWorktree(worktree);
+    worktree.applied = applied;
+    persist(run);
+    return { files, conflicts };
+  }
+  /** True when a settled run's worktree holds work that apply has not brought over yet. */
+  const unapplied = (run: Run): Promise<boolean> => run.resources.worktree ? hasUnappliedWork(run.resources.worktree) : Promise.resolve(false);
   /** Removes a settled run's worktree, and its branch while Git still has it there. Messages wait until it is done. */
   async function discard(run: Run): Promise<{ branchDeleted: boolean }> {
     const worktree = settledWorktree(run);
@@ -836,7 +850,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
 
   const manager: Manager = {
     runs, pendingStarts, isClosed: () => shuttingDown, bindUI, active, prepare, makeRunDirectory, launchRun, start, find, stop, message,
-    ensureMessageable, ensureWriterAvailable, apply: (run) => applyWorktree(settledWorktree(run)), discard, summary, briefView, answerOf, waitRuns, dashboardRows, dashboardDetail,
+    ensureMessageable, ensureWriterAvailable, apply, discard, unapplied, summary, briefView, answerOf, waitRuns, dashboardRows, dashboardDetail,
     setSkills: (list) => { skills = list; },
     setPeek: (run) => { peekTarget = run; refresh(); },
   };
