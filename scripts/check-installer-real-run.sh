@@ -474,7 +474,7 @@ expect_pi_removes 0 "pi-vibe-acp stays while mistral-vibe is neither installed n
 run_setup "mistral-vibe dry run exits 0" 0 install mistral-vibe --dry-run
 expect_row pi-vibe-acp "would remove" "the dry run says it would remove pi-vibe-acp"
 expect_pi_removes 0 "the dry run removes nothing"
-VIBE_SOURCE="git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.3"
+VIBE_SOURCE="git:github.com/Mohammed-Ashour/pi-mistral-vibe@v0.1.4"
 if grep -Fxq "$VIBE_SOURCE" "$STATE/pi-packages"; then echo "FAIL: the dry run installed mistral-vibe" >&2; exit 1; fi
 # Installed in this run, but the removal fails: a warning, not a failed run.
 PI_REMOVE_MODE=fail run_setup "mistral-vibe with a failing pi remove exits 0" 0 install mistral-vibe
