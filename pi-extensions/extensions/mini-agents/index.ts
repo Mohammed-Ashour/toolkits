@@ -541,7 +541,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
       context: ctx, directory, stats: emptyStats(), started: Date.now(), controller: new AbortController(),
     };
     run.resources = resourcesFor(run, { parent, skills: plan.skills, context: plan.context, conversation: plan.conversation,
-      thinkingLevel: plan.thinking });
+      thinkingLevel: plan.thinking, shared: plan.shared });
     // Reserve the writer slot before any asynchronous preparation.
     runs.set(run.id, run);
     bindUI(ctx);
