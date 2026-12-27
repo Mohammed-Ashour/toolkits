@@ -197,7 +197,8 @@ export async function applyWorktree(worktree: Worktree): Promise<{ files: string
     const env = { GIT_INDEX_FILE: join(scratch, "index") };
     await gitOk(["read-tree", "HEAD"], worktree.checkout, undefined, env);
     const present = files.filter((file) => existsSync(join(worktree.checkout, file)));
-    if (present.length) await gitOk(["add", "-u", "--", ...present], worktree.checkout, undefined, env);
+    // Files an earlier apply created are untracked here, so they are added too (even if ignored).
+    if (present.length) await gitOk(["add", "-f", "--", ...present], worktree.checkout, undefined, env);
     const result = await git(["apply", "--3way", "--whitespace=nowarn"], worktree.checkout, patch, env);
     const conflicts = [...result.stderr.matchAll(/^U (.+)$/gm)].map((match) => match[1]!);
     if (result.code !== 0 && !conflicts.length) throw new Error(`git apply failed: ${result.stderr.trim()}`);

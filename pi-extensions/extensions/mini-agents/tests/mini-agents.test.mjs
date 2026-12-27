@@ -1894,3 +1894,18 @@ test("run folders with a worktree are never pruned, and finished worktree runs s
   assert.deepEqual(extension.pruneRuns(runs, 1).sort(), [2]);
   assert.ok(runs.has(1), "the oldest run has a worktree, so it stays");
 });
+
+test("a second apply can change a file the first apply created", async () => {
+  const repo = fixture();
+  gitRepo(repo);
+  const worktree = await extension.createWorktree(repo, fixture(), 1, "grow");
+  writeFileSync(join(worktree.path, "new.txt"), "one\n");
+  await extension.commitWorktree(worktree, "add");
+  worktree.applied = (await extension.applyWorktree(worktree)).applied;
+  assert.equal(readFileSync(join(repo, "new.txt"), "utf8"), "one\n");
+  writeFileSync(join(worktree.path, "new.txt"), "one\ntwo\n");
+  await extension.commitWorktree(worktree, "grow");
+  const second = await extension.applyWorktree(worktree);
+  assert.deepEqual(second.conflicts, []);
+  assert.equal(readFileSync(join(repo, "new.txt"), "utf8"), "one\ntwo\n");
+});
