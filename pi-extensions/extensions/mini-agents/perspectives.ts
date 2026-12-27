@@ -12,37 +12,37 @@
 export type ContextLevel = "none" | "project" | "conversation";
 export const CONTEXT_LEVELS: readonly ContextLevel[] = ["none", "project", "conversation"];
 
-/** Built-in perspectives. Each is a way of looking, not a task: the purpose still says what to do. */
-export const PERSPECTIVES: Readonly<Record<string, string>> = {
-  skeptic: "Assume the obvious explanation and the claims in the task may be wrong. Look for evidence against them, and say what would change your mind.",
-  security: "Think like an attacker. Follow untrusted input across trust boundaries; look for injection, missing authorization, unsafe defaults, secrets and data leaks.",
-  maintainer: "You will own this code for years. Judge readability, coupling, naming, error handling and tests by the cost of the next change.",
-  newcomer: "You have never seen this project. Note where code, names or docs are confusing or assume knowledge, and what a newcomer would get wrong.",
-  user: "Take the side of the person using the software. Judge behaviour, defaults, error messages and edge cases by what they would expect.",
-  performance: "Look for work that grows with input size: hot paths, repeated I/O, needless allocation, blocking calls and missing caching.",
-  tester: "Look for behaviour no test pins down: edge cases, error paths and interactions. Name the concrete test that would catch each gap.",
-};
-
-/** Longest free-text perspective accepted. */
+/** Longest perspective accepted. */
 export const MAX_PERSPECTIVE = 600;
+/** Longest label shown in the widget and notices. */
+const LABEL_WIDTH = 16;
 
 export interface Perspective {
-  /** Short label for the widget and notices: the built-in name, or `custom`. */
+  /** Short label for the widget and notices: the perspective's first words. */
   label: string;
   instructions: string;
 }
 
+/** The first words of the perspective, cut at a word break to fit the label width. */
+export function perspectiveLabel(text: string): string {
+  const words = text.replace(/\s+/g, " ").trim().split(" ");
+  let label = words[0]!.slice(0, LABEL_WIDTH);
+  for (const word of words.slice(1)) {
+    if (label.length + 1 + word.length > LABEL_WIDTH) break;
+    label += ` ${word}`;
+  }
+  return label;
+}
+
 /**
- * A built-in name (any case) or free text describing the viewpoint. Empty means none. Throws for text
- * over MAX_PERSPECTIVE characters, so a misplaced task description fails the start instead of hiding there.
+ * The viewpoint the caller describes, in their own words. Empty means none. Throws for text over
+ * MAX_PERSPECTIVE characters, so a misplaced task description fails the start instead of hiding there.
  */
 export function resolvePerspective(value: string | undefined): Perspective | undefined {
   const text = value?.trim();
   if (!text) return undefined;
-  const name = text.toLowerCase();
-  if (Object.hasOwn(PERSPECTIVES, name)) return { label: name, instructions: PERSPECTIVES[name]! };
   if (text.length > MAX_PERSPECTIVE) throw new Error(`A perspective is at most ${MAX_PERSPECTIVE} characters; put the task in purpose.`);
-  return { label: "custom", instructions: text };
+  return { label: perspectiveLabel(text), instructions: text };
 }
 
 /** The context level from a call or flag. Undefined means `project`. Throws for anything else. */

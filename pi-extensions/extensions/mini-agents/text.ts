@@ -215,7 +215,7 @@ export function jobLog(job: Job): string[] {
 }
 
 /**
- * One line per agent: `◐ #2 review [skeptic] · gpt-6.2-sol · high · 1m12s · ↓38K · $0.21 · reading parser.ts`.
+ * One line per agent: `◐ #2 review [an attacker] · gpt-6.2-sol · high · 1m12s · ↓38K · $0.21 · reading parser.ts`.
  * Fixed fields come first. An escalated or fallen-back agent shows `↻` before its model. A finished agent
  * shows its stated confidence. The activity takes whatever room is left, and the result never exceeds width.
  */

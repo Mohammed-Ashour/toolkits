@@ -8,7 +8,7 @@ Install this extension, then `/reload` or restart Pi.
 
 ```text
 /mini-agents review: skipper review the current uncommitted changes
-/mini-agents --perspective skeptic --context none retries: is the retry logic actually safe?
+/mini-agents --perspective "assume the retry logic is wrong and prove it" --context none retries: check the retry logic
 /mini-agents --perspective "an on-call engineer at 3am" --skills review ops: review the alerting changes
 /mini-agents --pr review: deep review https://github.com/owner/project/pull/368
 /mini-agents --web sources: compare pytest fixture scopes, cite primary sources
@@ -25,7 +25,7 @@ Give each agent a name and purpose, separated by a colon. For independent views,
 
 Options:
 - Read-only by default, with file reads, Git diffs, GitHub evidence and `ask_user`.
-- `--perspective <name|"text">`, `--context none|project|conversation` and `--skills a,b`: see Perspectives and context.
+- `--perspective "viewpoint"`, `--context none|project|conversation` and `--skills a,b`: see Perspectives and context.
 - `--write` adds the parent's callable tools through its live permission checks. Manual starts ask for confirmation.
 - `--web` loads installed `pi-web-access` tools.
 - `--pr` saves and verifies a committed PR snapshot, then adds pinned head/base file reads. Include a PR URL, PR number, or "current PR" in the purpose. Without this option, no automatic PR snapshot is fetched.
@@ -34,17 +34,7 @@ A child that reads the same file range again while the file is unchanged gets a 
 
 ## Perspectives and context
 
-A **perspective** is how an agent looks at its task; the purpose still says what to do. Use a built-in or a short free-text viewpoint (up to 600 characters):
-
-| Perspective | Looks for |
-|---|---|
-| `skeptic` | Evidence against the obvious explanation and the task's own claims |
-| `security` | Untrusted input across trust boundaries, injection, authorization, secrets |
-| `maintainer` | Readability, coupling, naming, error handling: the cost of the next change |
-| `newcomer` | Code, names and docs that assume knowledge |
-| `user` | Behaviour, defaults, error messages and edge cases from the user's side |
-| `performance` | Work that grows with input: hot paths, repeated I/O, allocation, blocking |
-| `tester` | Behaviour no test pins down, with the test that would catch it |
+A **perspective** is the viewpoint an agent takes, in your own words (up to 600 characters), such as "an attacker probing the API" or "someone new to this codebase". The purpose still says what to do. The widget and notices label the agent with the perspective's first words.
 
 **Context** sets what an agent starts with besides its task and the launch checkout:
 
@@ -62,7 +52,7 @@ Above the editor, each live agent, and each agent waiting on a question, gets on
 ◐ #2 parser [review] · gpt-6.2-sol · high · 1m12s · ↓38K · $0.21 · reading parser.ts
 ```
 
-The glyph shows state: a spinner while running, `✓` done, `✗` failed, `■` cancelled, `?` waiting for a reply, `‖` interrupted by a restart. `[skeptic]` is the perspective, when one was given (`custom` for free text). Colors come from the theme: the model takes its tier color, and the thinking level uses the theme's thinking colors. `↓38K` is the agent's cumulative output tokens across completed responses; input and cache tokens are not counted. Cost comes from the provider's reported cost, and it is hidden when unknown or zero. An agent retried on a stronger model shows `↻` before that model (see Model selection). Lines are cut to the terminal width, and the activity shortens first. The widget never takes more than a third of the terminal height (at least one line). When agents don't fit, the last line reads `+k more · ctrl+\`.
+The glyph shows state: a spinner while running, `✓` done, `✗` failed, `■` cancelled, `?` waiting for a reply, `‖` interrupted by a restart. `[an attacker]` shows the first words of the perspective, when one was given. Colors come from the theme: the model takes its tier color, and the thinking level uses the theme's thinking colors. `↓38K` is the agent's cumulative output tokens across completed responses; input and cache tokens are not counted. Cost comes from the provider's reported cost, and it is hidden when unknown or zero. An agent retried on a stronger model shows `↻` before that model (see Model selection). Lines are cut to the terminal width, and the activity shortens first. The widget never takes more than a third of the terminal height (at least one line). When agents don't fit, the last line reads `+k more · ctrl+\`.
 
 - `/mini-agents` with no arguments always opens the dashboard, even with no agents yet. `Ctrl+\` opens it from anywhere. Its header totals active agents, output tokens and cost. Live agents come first, and a finished agent shows its stated `confidence high|medium|low`. `↑`/`↓` select, `Enter` opens the full log, `m` sends a message, `r` replies to a pending question, `s` stops the selected agent, `x` stops all active agents after confirmation, and `Esc` or `q` closes it. The footer lists only the keys that apply to the selected agent. `r` appears only when it has a question, and `s` only while it is running or waiting. Pressing a key that does not apply shows a short notice. `m` on an agent that cannot take messages shows the reason at once without opening the input. Actions return to the dashboard on the same agent. Start agents with `/mini-agents name: purpose`.
 - `/mini-agents peek [id]` shows the last eight log lines in a live panel. Without an ID, pick an agent. Completed agents can still be inspected.
@@ -84,7 +74,7 @@ One model-only tool, `mini_agents`, supports:
 
 ```json
 {"action":"start","name":"coverage","purpose":"Check parser scenario coverage","context":"conversation"}
-{"action":"start","agents":[{"name":"auth","purpose":"Review the token refresh path","perspective":"skeptic","context":"none"},{"name":"auth-sec","purpose":"Review the token refresh path","perspective":"security","skills":["security-best-practices"]}]}
+{"action":"start","agents":[{"name":"auth","purpose":"Review the token refresh path","perspective":"assume the refresh logic is wrong","context":"none"},{"name":"auth-sec","purpose":"Review the token refresh path","perspective":"an attacker probing the API","skills":["security-best-practices"]}]}
 {"action":"start","agents":[{"name":"docs","purpose":"Check README claims"},{"name":"tests","purpose":"List test gaps"}]}
 {"action":"wait","ids":[1,2],"timeoutSeconds":300}
 {"action":"wait","ids":[1,2],"until":"any"}

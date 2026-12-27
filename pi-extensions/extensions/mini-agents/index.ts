@@ -19,7 +19,7 @@ import { emptyStats, isProviderFailure, runJob, runLimitMs, START_TOOL, statsLin
 import { createConfig, overlayOptions } from "./config.ts";
 import { readGithubPr } from "./github.ts";
 import { alwaysDenied, classify, keyOf, nextTier, pickModel, THINKING_LEVELS, type ModelInfo, type Tier } from "./models.ts";
-import { parseContext, PERSPECTIVES, resolvePerspective, selectSkills, type ContextLevel, type Perspective } from "./perspectives.ts";
+import { parseContext, resolvePerspective, selectSkills, type ContextLevel, type Perspective } from "./perspectives.ts";
 import { configOptions } from "./routing.ts";
 import { readDefaults, readSettings } from "./settings.ts";
 import { loadRecords, saveRecord } from "./store.ts";
@@ -835,13 +835,13 @@ export default function miniAgents(pi: ExtensionAPI): void {
 
   const thinkingSchema = Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const, { description: "start: thinking level; default is the routed tier's level, else the parent's" }));
   const lensFields = {
-    perspective: Type.Optional(Type.String({ minLength: 1, description: `start: how the agent looks at the task, a built-in (${Object.keys(PERSPECTIVES).join(", ")}) or a short free-text viewpoint` })),
+    perspective: Type.Optional(Type.String({ minLength: 1, description: "start: the viewpoint the agent takes, in a sentence, e.g. an attacker probing the API, or someone new to the codebase" })),
     context: Type.Optional(StringEnum(["none", "project", "conversation"] as const, { description: "start: what it starts with besides the task: none, project (default; AGENTS.md and named skills) or conversation (plus your recent conversation)" })),
     skills: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "start: skill names the agent may use, or [\"*\"] for all. Default none." })),
   };
   pi.registerTool({
     name: START_TOOL, label: "Mini-agents", exposure: "model-only",
-    description: `Background mini-agents for side research, reviews and broad searches, which keeps your own context small. Give agents different perspectives (e.g. skeptic, security, maintainer) for independent views; with context none they start with nothing from this session. To run several at once, start them in one call with agents:[{name,purpose}, ...] (max 6), then call wait with their ids instead of polling status. wait returns each agent's state, confidence and a short answer once all are finished (with until:"any", as soon as one is, so you can act on early results and wait again for the rest), one asks a question (once per question), or timeoutSeconds (default 300, max 1800) passes; the full reports are in the paths it returns. An unknown ID is reported as state unknown. A wait with no running agents of yours returns outcome none. start also accepts a single name and purpose, with optional readOnly (default true), web, pr, tools, model, thinking, perspective, context and skills. A failed model is retried once on another provider when the error says the model or provider cannot serve it. list, status, message and stop manage agents; runs are saved, so after a restart list shows them and a message resumes an interrupted one. A pending question needs a message reply with its agent ID. At most one writable agent runs at a time. Only use token when supplied by /mini-agents for manual startup.`,
+    description: `Background mini-agents for side research, reviews and broad searches, which keeps your own context small. Give agents different perspectives (a viewpoint in a sentence) for independent views; with context none they start with nothing from this session. To run several at once, start them in one call with agents:[{name,purpose}, ...] (max 6), then call wait with their ids instead of polling status. wait returns each agent's state, confidence and a short answer once all are finished (with until:"any", as soon as one is, so you can act on early results and wait again for the rest), one asks a question (once per question), or timeoutSeconds (default 300, max 1800) passes; the full reports are in the paths it returns. An unknown ID is reported as state unknown. A wait with no running agents of yours returns outcome none. start also accepts a single name and purpose, with optional readOnly (default true), web, pr, tools, model, thinking, perspective, context and skills. A failed model is retried once on another provider when the error says the model or provider cannot serve it. list, status, message and stop manage agents; runs are saved, so after a restart list shows them and a message resumes an interrupted one. A pending question needs a message reply with its agent ID. At most one writable agent runs at a time. Only use token when supplied by /mini-agents for manual startup.`,
     parameters: Type.Object({
       action: StringEnum(["start", "wait", "list", "status", "message", "stop"] as const),
       id: Type.Optional(Type.Integer({ minimum: 1 })),
@@ -949,8 +949,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
 
   const help = [
     "/mini-agents                 dashboard of all agents (also Ctrl+\\): ↑↓ select · Enter log · m message · r reply · s stop · x stop active",
-    "/mini-agents [--perspective <name|\"text\">] [--context none|project|conversation] [--skills a,b] [--write] [--web] [--pr] <name>: <purpose>",
-    `Perspectives: ${Object.keys(PERSPECTIVES).join(", ")}, or quoted free text`,
+    "/mini-agents [--perspective \"viewpoint\"] [--context none|project|conversation] [--skills a,b] [--write] [--web] [--pr] <name>: <purpose>",
     "/mini-agents list | help",
     "/mini-agents config          settings panel: model, routing, budget, free models, thinking, blocked models (each change saved at once)",
     "/mini-agents config model <provider/id|auto> | routing on|off | budget <frugal|balanced|max> | free on|off",

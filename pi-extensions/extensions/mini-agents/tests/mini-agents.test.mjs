@@ -1234,8 +1234,8 @@ const skill = (name) => ({ name, description: `The ${name} workflow`, filePath: 
   sourceInfo: { source: "user", path: `/skills/${name}/SKILL.md` }, disableModelInvocation: false });
 
 test("perspectives, context levels and skill selection validate their input", () => {
-  assert.deepEqual(extension.resolvePerspective("Security"), { label: "security", instructions: extension.PERSPECTIVES.security });
-  assert.deepEqual(extension.resolvePerspective("  a release manager weighing risk  "), { label: "custom", instructions: "a release manager weighing risk" });
+  assert.deepEqual(extension.resolvePerspective("  a release manager weighing risk  "), { label: "a release", instructions: "a release manager weighing risk" });
+  assert.equal(extension.perspectiveLabel("supercalifragilisticexpialidocious reviewer"), "supercalifragili");
   assert.equal(extension.resolvePerspective(""), undefined);
   assert.throws(() => extension.resolvePerspective("x".repeat(601)), /at most 600/);
   assert.equal(extension.parseContext(undefined), "project");
@@ -1274,12 +1274,12 @@ test("a perspective, context none and named skills shape what the child sees", a
     writeFileSync(join(h.context.cwd, "AGENTS.md"), "PROJECT-RULE-MARKER\n");
     h.events.get("before_agent_start")({ systemPromptOptions: { skills: [skill("review"), skill("html")] } });
     await manage(h, { action: "start", agents: [
-      { name: "fresh", purpose: "Look at retries", perspective: "skeptic", context: "none" },
+      { name: "fresh", purpose: "Look at retries", perspective: "an attacker probing the API", context: "none" },
       { name: "project", purpose: "Look at retries", perspective: "an on-call engineer at 3am", skills: ["html"] },
     ] });
     await waitFor(() => h.reports.length === 2);
     const system = (name) => JSON.stringify(service.requests.find((request) => JSON.stringify(request).includes(`named ${name}`)).messages[0]);
-    assert.match(system("fresh"), /Your perspective: Assume the obvious explanation/);
+    assert.match(system("fresh"), /Your perspective: an attacker probing the API/);
     assert.match(system("fresh"), /no background from the main session/);
     assert.doesNotMatch(system("fresh"), /PROJECT-RULE-MARKER/);
     assert.doesNotMatch(system("fresh"), /The review workflow/);
@@ -1288,7 +1288,7 @@ test("a perspective, context none and named skills shape what the child sees", a
     assert.match(system("project"), /The html workflow/);
     assert.doesNotMatch(system("project"), /The review workflow/);
     const listed = await manage(h, { action: "list" });
-    assert.deepEqual(listed.map((run) => [run.perspective, run.context]), [["skeptic", "none"], ["custom", "project"]]);
+    assert.deepEqual(listed.map((run) => [run.perspective, run.context]), [["an attacker", "none"], ["an on-call", "project"]]);
     await assert.rejects(manage(h, { action: "start", name: "x", purpose: "y", skills: ["missing"] }), /Unknown skill: missing/);
     await assert.rejects(manage(h, { action: "start", name: "x", purpose: "y", context: "everything" }), /context must be one of/);
   } finally { await h.close(); }
