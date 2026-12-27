@@ -1793,7 +1793,12 @@ test("worktree writers run at once on their own branches, then apply, conflict a
     await waitFor(() => h.reports.length === 4);
     assert.equal(git("show", `${alphaBranch}:shared.txt`), "gamma\n", "a follow-up continues in the same worktree");
 
-    const applied = await manage(h, { action: "apply", id: 1 });
+    const applying = manage(h, { action: "apply", id: 1 });
+    await new Promise((resolve) => setImmediate(resolve)); // past the confirmation, into the apply
+    // While it applies, the agent takes no message and no second apply or discard.
+    await assert.rejects(manage(h, { action: "message", id: 1, message: "more" }), /being applied/);
+    await assert.rejects(manage(h, { action: "discard", id: 1 }), /already being applied/);
+    const applied = await applying;
     assert.deepEqual(applied.applied, { files: ["shared.txt"], conflicts: [] });
     assert.equal(readFileSync(join(h.context.cwd, "shared.txt"), "utf8"), "gamma\n");
     assert.equal(readFileSync(join(h.context.cwd, "carried.txt"), "utf8"), "uncommitted\n", "the user's own changes stay");
@@ -1908,4 +1913,24 @@ test("a second apply can change a file the first apply created", async () => {
   const second = await extension.applyWorktree(worktree);
   assert.deepEqual(second.conflicts, []);
   assert.equal(readFileSync(join(repo, "new.txt"), "utf8"), "one\ntwo\n");
+});
+
+test("apply leaves a file you deleted deleted, follows dangling symlinks when containing writes, and works without the worktree folder", async () => {
+  const repo = fixture();
+  const git = gitRepo(repo);
+  const worktree = await extension.createWorktree(repo, fixture(), 1, "edges");
+  writeFileSync(join(worktree.path, "shared.txt"), "agent\n");
+  writeFileSync(join(worktree.path, "added.txt"), "new\n");
+  await extension.commitWorktree(worktree, "edits");
+  rmSync(join(repo, "shared.txt"));
+  // The worktree folder is gone, but the branch still has the committed work.
+  git("worktree", "remove", "--force", worktree.path);
+  const result = await extension.applyWorktree(worktree);
+  assert.deepEqual(result.conflicts, ["shared.txt"]);
+  assert.equal(existsSync(join(repo, "shared.txt")), false, "your deletion stands");
+  assert.equal(readFileSync(join(repo, "added.txt"), "utf8"), "new\n");
+  // A symlink in the worktree pointing at a file not yet created in the checkout: a write through it is refused.
+  const tree = fixture();
+  symlinkSync(join(repo, "src", "new.ts"), join(tree, "evil"));
+  assert.throws(() => extension.assertInWorktree("write", { path: join(tree, "evil") }, { path: tree }), /outside the worktree/);
 });

@@ -5,7 +5,7 @@
  */
 import { execFile, execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, readlinkSync, realpathSync, rmSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -43,11 +43,18 @@ async function gitOk(args: string[], cwd: string, input?: Buffer, env?: NodeJS.P
   return result.stdout.toString();
 }
 
-/** `path` with symlinks resolved, for a path that may not exist yet: its nearest existing folder is resolved. */
-function realish(path: string): string {
+/**
+ * `path` with symlinks resolved, for a path that may not exist yet: its nearest existing folder is
+ * resolved, and a symlink whose target doesn't exist yet (where a write would go) is followed too.
+ */
+function realish(path: string, depth = 0): string {
   let current = resolve(path);
   const rest: string[] = [];
-  while (!existsSync(current) && dirname(current) !== current) {
+  for (;;) {
+    let link = false;
+    try { link = lstatSync(current).isSymbolicLink(); } catch { /* missing */ }
+    if (link && !existsSync(current) && depth < 40) return join(realish(resolve(dirname(current), readlinkSync(current)), depth + 1), ...rest);
+    if (existsSync(current) || dirname(current) === current) break;
     rest.unshift(basename(current));
     current = dirname(current);
   }
@@ -182,27 +189,36 @@ export async function hasUnappliedWork(worktree: Worktree): Promise<boolean> {
  * Brings the branch's work since the last apply into the launch checkout's working tree with a three-way
  * merge, keeping the user's own uncommitted edits and never touching their index: the patch is applied
  * against a temporary index built from the working tree. Symlinks and file modes come through as Git
- * records them. Returns the files changed, those left with conflict markers, and the branch commit
- * applied, which the caller saves as the next apply's starting point.
+ * records them. A file the agent changed that the user has deleted stays deleted. Returns the files
+ * changed, those left with conflict markers or skipped as deleted, and the branch commit applied, which
+ * the caller saves as the next apply's starting point.
  */
 export async function applyWorktree(worktree: Worktree): Promise<{ files: string[]; conflicts: string[]; applied: string }> {
   const tip = (await gitOk(["rev-parse", worktree.branch], worktree.checkout)).trim();
-  const range = `${worktree.applied ?? worktree.base}..${tip}`;
+  const start = worktree.applied ?? worktree.base;
+  const range = `${start}..${tip}`;
   const files = (await gitOk(["diff", "--name-only", "--no-renames", "-z", range], worktree.checkout)).split("\0").filter(Boolean);
   if (!files.length) return { files, conflicts: [], applied: tip };
-  const patch = (await git([...DIFF, range], worktree.checkout)).stdout;
+  // A file the agent changed that you deleted since is left deleted and reported, never silently brought back.
+  const deleted: string[] = [];
+  for (const file of files) {
+    if (!existsSync(join(worktree.checkout, file)) && (await git(["cat-file", "-e", `${start}:${file}`], worktree.checkout)).code === 0) deleted.push(file);
+  }
+  const kept = files.filter((file) => !deleted.includes(file));
+  if (!kept.length) return { files, conflicts: deleted, applied: tip };
+  const patch = (await git([...DIFF, range, "--", ...kept], worktree.checkout)).stdout;
   const scratch = mkdtempSync(join(tmpdir(), "mini-agents-apply-"));
   try {
     // The temporary index matches the working tree, so `--3way` merges with the user's edits as they are.
     const env = { GIT_INDEX_FILE: join(scratch, "index") };
     await gitOk(["read-tree", "HEAD"], worktree.checkout, undefined, env);
-    const present = files.filter((file) => existsSync(join(worktree.checkout, file)));
+    const present = kept.filter((file) => existsSync(join(worktree.checkout, file)));
     // Files an earlier apply created are untracked here, so they are added too (even if ignored).
     if (present.length) await gitOk(["add", "-f", "--", ...present], worktree.checkout, undefined, env);
     const result = await git(["apply", "--3way", "--whitespace=nowarn"], worktree.checkout, patch, env);
     const conflicts = [...result.stderr.matchAll(/^U (.+)$/gm)].map((match) => match[1]!);
     if (result.code !== 0 && !conflicts.length) throw new Error(`git apply failed: ${result.stderr.trim()}`);
-    return { files, conflicts, applied: tip };
+    return { files, conflicts: [...conflicts, ...deleted], applied: tip };
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -224,7 +240,6 @@ async function registered(worktree: Worktree): Promise<boolean> {
  */
 export async function discardWorktree(worktree: Worktree): Promise<{ branchDeleted: boolean }> {
   if (!(await registered(worktree))) {
-    await git(["worktree", "prune"], worktree.checkout);
     if (existsSync(worktree.path)) throw new Error(`${worktree.path} is no longer a Git worktree of branch ${worktree.branch}; it was left in place.`);
     return { branchDeleted: false };
   }

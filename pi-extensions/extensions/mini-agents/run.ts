@@ -36,8 +36,8 @@ export interface Run {
   deadline?: number;
   /** Set when a retry failed and the first answer was kept. */
   retryFailure?: string;
-  /** True while its worktree is being discarded; messages are refused meanwhile. */
-  discarding?: boolean;
+  /** Set while its worktree is being applied or discarded; messages and the other action wait meanwhile. */
+  managing?: "apply" | "discard";
   /** True once the run used its one retry (fallback or escalation), whether or not it succeeded. */
   retried?: boolean;
   /** Skill names the caller chose. A restored run resolves them against the session's skills when resumed. */

@@ -686,7 +686,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     } else if (run.controller.signal.aborted || ["failed", "cancelled"].includes(run.job.state)) throw new Error("This agent is closed. Start a new agent.");
     // Finished but not yet settled: its report or worktree commit is still being written.
     if (!active(run) && !run.settled) throw new Error(`Mini-agent #${run.id} is still finishing. Message it again in a moment.`);
-    if (run.discarding) throw new Error(`Mini-agent #${run.id}'s worktree is being discarded.`);
+    if (run.managing) throw new Error(`Mini-agent #${run.id}'s worktree is being ${run.managing === "apply" ? "applied" : "discarded"}. Message it again when that is done.`);
     if (active(run) || run.options.readOnly !== false) return;
     if (run.options.isolation !== "worktree") ensureWriterAvailable(run);
     else if (!run.resources.worktree || !existsSync(run.resources.worktree.path)) throw new Error("This agent's worktree is gone. Start a new agent.");
@@ -703,26 +703,38 @@ export default function miniAgents(pi: ExtensionAPI): void {
    * work since the last apply into the checkout, and remembers what was applied.
    */
   async function apply(run: Run): Promise<{ files: string[]; conflicts: string[] }> {
+    const worktree = managed(run, "apply");
+    try {
+      // A worktree folder that is gone still leaves its branch's committed work to apply.
+      if (existsSync(worktree.path)) await commitWorktree(worktree, `mini-agent #${run.id}: ${run.job.name}`);
+      const { files, conflicts, applied } = await applyWorktree(worktree);
+      worktree.applied = applied;
+      persist(run);
+      return { files, conflicts };
+    } finally {
+      run.managing = undefined;
+      refresh();
+    }
+  }
+  /** Claims a settled run's worktree for one apply or discard at a time; messages wait until it is released. */
+  function managed(run: Run, kind: "apply" | "discard"): Worktree {
     const worktree = settledWorktree(run);
-    await commitWorktree(worktree, `mini-agent #${run.id}: ${run.job.name}`);
-    const { files, conflicts, applied } = await applyWorktree(worktree);
-    worktree.applied = applied;
-    persist(run);
-    return { files, conflicts };
+    if (run.managing) throw new Error(`Mini-agent #${run.id}'s worktree is already being ${run.managing === "apply" ? "applied" : "discarded"}.`);
+    run.managing = kind;
+    return worktree;
   }
   /** True when a settled run's worktree holds work that apply has not brought over yet. */
   const unapplied = (run: Run): Promise<boolean> => run.resources.worktree ? hasUnappliedWork(run.resources.worktree) : Promise.resolve(false);
   /** Removes a settled run's worktree, and its branch while Git still has it there. Messages wait until it is done. */
   async function discard(run: Run): Promise<{ branchDeleted: boolean }> {
-    const worktree = settledWorktree(run);
-    run.discarding = true;
+    const worktree = managed(run, "discard");
     try {
       const outcome = await discardWorktree(worktree);
       run.resources.worktree = undefined;
       persist(run);
       return outcome;
     } finally {
-      run.discarding = false;
+      run.managing = undefined;
       refresh();
     }
   }
