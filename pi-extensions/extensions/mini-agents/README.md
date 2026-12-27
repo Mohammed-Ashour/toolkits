@@ -13,6 +13,9 @@ Install this extension, then `/reload` or restart Pi.
 /mini-agents --pr review: deep review https://github.com/owner/project/pull/368
 /mini-agents --web sources: compare pytest fixture scopes, cite primary sources
 /mini-agents --write --context conversation parser: add the parser tests we discussed
+/mini-agents --worktree lexer: fix the lexer's unicode handling
+/mini-agents apply 2
+/mini-agents discard 2
 /mini-agents list
 /mini-agents peek 1
 /mini-agents message 1 also check validation failures
@@ -27,6 +30,7 @@ Options:
 - Read-only by default, with file reads, Git diffs, GitHub evidence and `ask_user`.
 - `--context none|project|conversation` and `--skills a,b`: see Context and skills.
 - `--write` adds the parent's callable tools through its live permission checks. Manual starts ask for confirmation.
+- `--worktree` is `--write` in its own Git worktree and branch, so several writers can run at once. See Parallel writers.
 - `--web` loads installed `pi-web-access` tools.
 - `--pr` saves and verifies a committed PR snapshot, then adds pinned head/base file reads. Include a PR URL, PR number, or "current PR" in the purpose. Without this option, no automatic PR snapshot is fetched.
 
@@ -55,13 +59,14 @@ mini-agents · 2 running · 1 asking · ↓63K · $0.33 · ctrl+\ dashboard
 
 The glyph shows state: a spinner while running, `✓` done, `✗` failed, `■` cancelled, `?` waiting for a reply, `‖` interrupted by a restart. `↓38K` is the agent's output tokens. The header with totals appears when two or more agents are live. The model shows in a row only after a retry moved the run, as `↻ model`; the model, thinking level and cost are in the dashboard. Lines are cut to the terminal width, and the activity shortens first. The widget never takes more than a third of the terminal height (at least one line). When agents don't fit, the last line reads `+k more · ctrl+\`.
 
-- `/mini-agents` with no arguments always opens the dashboard, even with no agents yet. `Ctrl+\` opens it from anywhere. Its header totals active agents, output tokens and cost. Live agents come first, and a finished agent shows its stated confidence. The selected agent's details show beside the list in terminals at least 100 columns wide, and below it otherwise: model and thinking level, any retry, context and skills, purpose, turns and timings, cost, and its latest log lines, answer, question or stop reason. It redraws each second only while an agent is live. `↑`/`↓` select, `Enter` opens the full log, `m` sends a message (on an interrupted agent, resumes it), `r` replies to a pending question, `s` stops the selected agent, `x` stops all active agents after confirmation, and `Esc` or `q` closes it. The footer lists only the keys that apply to the selected agent. `r` appears only when it has a question, and `s` only while it is running or waiting. Pressing a key that does not apply shows a short notice. `m` on an agent that cannot take messages shows the reason at once without opening the input. Actions return to the dashboard on the same agent. Start agents with `/mini-agents name: purpose`.
+- `/mini-agents` with no arguments always opens the dashboard, even with no agents yet. `Ctrl+\` opens it from anywhere. Its header totals active agents, output tokens and cost. Live agents come first, and a finished agent shows its stated confidence. The selected agent's details show beside the list in terminals at least 100 columns wide, and below it otherwise: model and thinking level, any retry, context and skills, purpose, turns and timings, cost, and its latest log lines, answer, question or stop reason. It redraws each second only while an agent is live. `↑`/`↓` select, `Enter` opens the full log, `m` sends a message (on an interrupted agent, resumes it), `r` replies to a pending question, `s` stops the selected agent, `a` applies and `d` discards (after confirmation) a worktree agent's branch, `x` stops all active agents after confirmation, and `Esc` or `q` closes it. The footer lists only the keys that apply to the selected agent. `r` appears only when it has a question, `s` only while it is running or waiting, and `a` and `d` only for a worktree agent, whose details also show `worktree <branch>`. Pressing a key that does not apply shows a short notice. `m` on an agent that cannot take messages shows the reason at once without opening the input. Actions return to the dashboard on the same agent. Start agents with `/mini-agents name: purpose`.
 - `/mini-agents peek [id]` shows the last eight log lines in a live panel. Without an ID, pick an agent. Completed agents can still be inspected.
 - `/mini-agents peek close` closes the panel without stopping the agent.
 - `/mini-agents peek log [id]` opens the full retained scrollable log. Arrows/PgUp/PgDn scroll, End follows, Esc or `q` closes.
 - `/mini-agents message <id> <text>` queues a message after current work or resumes a completed agent's existing conversation. If it is waiting for an answer, the message answers that question instead.
 - `/mini-agents reply <id> [answer]` answers a pending question, prompting for text if omitted. Questions notify the user and appear in the parent conversation without opening a modal.
 - `/mini-agents stop [id]` cancels work and closes the child's session. Without an ID, pick an agent. `stop all` closes all agents. Cancellation does not undo edits. On a finished agent it only closes the session and keeps its done or failed state. The dashboard's `s` never closes a finished agent, so follow-ups still work there.
+- `/mini-agents apply <id>` and `/mini-agents discard <id>` apply or discard a finished worktree agent's branch. See Parallel writers.
 - `/mini-agents help` shows syntax. Subcommands and flags autocomplete.
 - `/mini-agents config` opens the settings panel: model, routing, budget, free models, thinking per tier and blocked models. Every change is saved at once. See Settings below.
 
@@ -71,7 +76,7 @@ Results and questions appear in the parent chat as cards, without triggering a m
 
 ## Model tool
 
-One model-only tool, `mini_agents`, supports:
+One model-only tool, `mini_agents`, supports start, wait, list, status, message, stop, apply and discard:
 
 ```json
 {"action":"start","name":"coverage","purpose":"Check parser scenario coverage","context":"conversation"}
@@ -81,13 +86,16 @@ One model-only tool, `mini_agents`, supports:
 {"action":"wait","ids":[1,2],"until":"any"}
 {"action":"start","name":"lookup","purpose":"Find where retries are configured","model":"openai-codex/gpt-6-luna","thinking":"low"}
 {"action":"start","name":"builder","purpose":"Add parser tests","readOnly":false,"tools":["read","edit","write","bash"]}
+{"action":"start","agents":[{"name":"lexer","purpose":"Fix the lexer","readOnly":false,"isolation":"worktree"},{"name":"docs","purpose":"Update the docs","readOnly":false,"isolation":"worktree"}]}
+{"action":"apply","id":2}
+{"action":"discard","id":2}
 {"action":"list"}
 {"action":"status","id":1}
 {"action":"message","id":1,"message":"Focus on invalid inputs"}
 {"action":"stop","id":1}
 ```
 
-Start returns IDs immediately. `agents` starts up to six at once; every entry is validated before any starts, and at most one may be writable. Optional `model` is a `provider/model-id`, and without it the model is chosen as described in Model selection; optional `thinking` (`off` to `max`) sets the agent's thinking level; `web` and `pr` correspond to command flags. `tools` limits parent-proxied tools and requires `readOnly: false`. `context` and `skills` work on each entry. Fixed read-only helpers, web tools when requested, and `ask_user` remain available. Start, list and status include the model, `tier` (when routed), `thinking`, `context`, purpose, state, `tokens` (cumulative output tokens), `cost`, `stats` (turns, model and tool time, input and output tokens), `confidence`, `escalatedFrom` or `fallbackFrom` when retried, a bounded `summary` (status), recent log lines and report path.
+Start returns IDs immediately. `agents` starts up to six at once; every entry is validated before any starts, and at most one may be a writer without `isolation: "worktree"`. Optional `model` is a `provider/model-id`, and without it the model is chosen as described in Model selection; optional `thinking` (`off` to `max`) sets the agent's thinking level; `web` and `pr` correspond to command flags. `tools` limits parent-proxied tools and requires `readOnly: false`. `isolation` (`shared`, the default, or `worktree`) also needs `readOnly: false`; see Parallel writers. `context` and `skills` work on each entry. Fixed read-only helpers, web tools when requested, and `ask_user` remain available. Start, list and status include the model, `tier` (when routed), `thinking`, `context`, purpose, state, `tokens` (cumulative output tokens), `cost`, `stats` (turns, model and tool time, input and output tokens), `confidence`, `escalatedFrom` or `fallbackFrom` when retried, a bounded `summary` (status), recent log lines and report path.
 
 `wait` takes `ids` (default: running agents this model started), `timeoutSeconds` (default 300, max 1800) and `until` (`all`, the default, or `any`). It returns when every listed agent has finished (done, failed or cancelled; with `until: "any"`, when the first listed one has, so the parent can act on early results and wait again for the rest), when one asks a question the wait has not returned before, or at the timeout, and gives each agent's compact result: `id`, `name`, `state`, `model`, `tier`, `tokens`, `cost`, `confidence`, `summary`, `question` when asked, `note` when a retry failed, and `reportPath`. An unknown or pruned ID returns `{id, state: "unknown"}` for that agent and does not fail the call. A bare `wait` with no running agents of this model returns `outcome: "none"` at once. Each question is returned once: a later `wait` on the same question blocks until a reply, completion or timeout. While waiting, the tool streams a one-line progress update when an agent changes state. Use `wait` rather than polling `status`. Esc aborts the parent turn, which cancels the wait; the agents keep running. Side research, reviews and broad searches are good candidates for agents, since the parent only reads their short results.
 
@@ -155,7 +163,20 @@ The settings file is `~/.pi/agent/mini-agents-models.json`, next to the saved `m
 
 Each agent captures its launch directory, Git branch and commit. Relative paths, resource discovery and GitHub PR resolution use that directory, including after queued startup. Detached HEAD, unborn branches and unavailable Git state are explicit. A writable child rejects an executor from a different directory.
 
-Writable agents share the current checkout with the parent. Only one writable agent can be active at a time, including queued startup and question waiting. Completed writers can resume only when no other writer is active. There is no worktree isolation, branch lock or rollback. Avoid simultaneous edits to the same files and review changes before committing.
+By default writable agents share the current checkout with the parent. Only one such writer can be active at a time, including queued startup and question waiting, and a completed one can resume only when no other shared writer is active. There is no branch lock or rollback. Avoid simultaneous edits to the same files and review changes before committing.
+
+### Parallel writers
+
+A writer started with `--worktree` (tool: `isolation: "worktree"`, with `readOnly: false`) gets its own Git worktree in its run folder, `<run folder>/worktree`, on a new branch `mini-agents/<id>-<name>` from the launch checkout's `HEAD`. Your uncommitted changes to tracked files are copied in and committed there as the branch's base, so the branch's diff holds only the agent's work; untracked files are not copied. Worktree writers don't hold the shared writer slot, so several run at once, next to at most one shared writer. The launch directory must be inside a Git repository with at least one commit; read-only agents can't use it.
+
+The child works in the worktree: its working directory and launch details point there. Its edits still go through the parent's tools and live permission checks, with the arguments pointed at the worktree: a relative `path` resolves in the worktree, an absolute path inside the launch checkout moves to the same place in the worktree, and `bash` commands first `cd` into it. `git_changes` reads the worktree.
+
+When the run settles (done, failed or cancelled), everything in the worktree is committed to its branch as `mini-agent #<id>: <name>`, with the repository's Git identity (or `mini-agents <mini-agents@localhost>` when none is set), skipping hooks and signing. The report and the result notice give the branch, the worktree path and `git diff --stat` of the branch's work. A follow-up message continues in the same worktree and commits again.
+
+- `apply` (`/mini-agents apply <id>`, dashboard `a`) runs `git apply --3way` with the branch's diff on the launch checkout and leaves the result uncommitted for review. It reports the files changed and any conflicts, which are left as conflict markers to resolve.
+- `discard` (`/mini-agents discard <id>`, dashboard `d`) removes the worktree and deletes the branch. The agent can't take messages after that.
+
+Both refuse while the agent is running. The worktree and branch are kept until you discard them.
 
 Parent-proxied tools keep validation, permission mode, approvals and result hooks live. Callable custom/MCP tools are included unless limited with `tools`; hidden and model-only tools are excluded. Removed or disabled tools fail rather than falling back to unrestricted implementations. Fixed read-only helpers and optional web tools run locally in the child. Tool restrictions are not an OS sandbox; files read by a child go to its model provider.
 

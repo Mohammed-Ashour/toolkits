@@ -9,6 +9,7 @@ import type { ContextLevel } from "./context.ts";
 import type { RunStats } from "./child.ts";
 import type { PrSnapshot } from "./github.ts";
 import type { Tier } from "./models.ts";
+import type { Worktree } from "./worktree.ts";
 
 export const RECORD_FILE = "run.json";
 const VERSION = 1;
@@ -31,6 +32,8 @@ export interface RunRecord {
   options: AgentOptions;
   /** The pinned PR a `pr` run reviews, so a resumed run keeps reading the same revision. */
   prSnapshot?: PrSnapshot;
+  /** The worktree and branch of an isolation `worktree` writer, until it is discarded. */
+  worktree?: Worktree;
   state: State;
   activity: string;
   output: string;
@@ -69,6 +72,7 @@ export function validRecord(value: unknown): value is RunRecord {
     && STATES.includes(r.state as string) && CONTEXTS.includes(r.context as string)
     && Array.isArray(r.skills) && r.skills.every(isText) && !!r.options && typeof r.options === "object"
     && isCount(r.started) && isCount(r.tokens) && isCount(r.cost)
+    && (r.worktree === undefined || !!r.worktree && typeof r.worktree === "object" && ["path", "branch", "base", "checkout"].every((key) => isText((r.worktree as Record<string, unknown>)[key])))
     && !!stats && typeof stats === "object" && ["turns", "modelMs", "toolMs", "tools", "inputTokens", "outputTokens"].every((key) => isCount(stats[key]));
 }
 

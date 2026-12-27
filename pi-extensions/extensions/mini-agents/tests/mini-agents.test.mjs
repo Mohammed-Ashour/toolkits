@@ -48,9 +48,10 @@ function fixture() { return mkdtempSync(join(temporary, "case-")); }
  * models (lite < pro < max). `fail` lists model IDs that return HTTP 400, and `confidence` maps a
  * model ID to the `Confidence:` line it ends with. `failAfter` maps a model ID to how many requests it
  * serves before it starts failing. A purpose containing `GATE-<name>` holds its
- * response until `open("<name>")`, so tests can control finishing order.
+ * response until `open("<name>")`, so tests can control finishing order. With `writes`, a user message
+ * containing `WRITE-<word>` gets a `write` of `<word>` to shared.txt.
  */
-async function modelServer(mode = "success", { extraModel = false, ladder = false, fail = [], failAfter = {}, confidence = {}, outputPrice = 0, toolOnly = [], hangs = [], failStatus = 400 } = {}) {
+async function modelServer(mode = "success", { extraModel = false, ladder = false, fail = [], failAfter = {}, confidence = {}, outputPrice = 0, toolOnly = [], hangs = [], failStatus = 400, writes = false } = {}) {
   const requests = [];
   const gates = new Map();
   const gate = (name) => {
@@ -106,6 +107,11 @@ async function modelServer(mode = "success", { extraModel = false, ladder = fals
     } else if (mode === "web" && requests.length === 1 && requests[0].tools.some((tool) => tool.function.name === "web_enable")) {
       response.write(chunk({ role: "assistant", tool_calls: [{ index: 0, id: "enable-web", type: "function",
         function: { name: "web_enable", arguments: "{}" } }] }));
+      response.write(chunk({}, "tool_calls"));
+    } else if (writes && parsed.messages.at(-1).role === "user" && /WRITE-(\w+)/.test(JSON.stringify(parsed.messages.at(-1).content))) {
+      const word = /WRITE-(\w+)/.exec(JSON.stringify(parsed.messages.at(-1).content))[1];
+      response.write(chunk({ role: "assistant", tool_calls: [{ index: 0, id: `write-${word}`, type: "function",
+        function: { name: "write", arguments: JSON.stringify({ path: "shared.txt", content: `${word}\n` }) } }] }));
       response.write(chunk({}, "tool_calls"));
     } else if (toolOnly.includes(parsed.model)) {
       // A response with a tool call and no text, so it has usage but no answer.
@@ -1459,6 +1465,25 @@ test("the dashboard shows the selected agent's details beside the list when wide
   assert.ok(narrow.some((line) => line === "gpt-6.2-sol · high"));
 });
 
+test("the dashboard shows a worktree line, and a and d act only on worktree agents", () => {
+  let worktree;
+  const actions = [];
+  const dashboard = extension.createDashboard({ rows: () => [view({ state: "done" })], detail: () => ({ purpose: "Edit", context: "project", skills: [], stats: "", recent: [], worktree }),
+    tui: { requestRender: () => {}, terminal: { rows: 40 } }, theme: plain, done: (action) => actions.push(action) });
+  try {
+  dashboard.handleInput("a");
+  assert.match(dashboard.render(130).at(-1), /#4 has no worktree/);
+  assert.ok(!dashboard.render(130).some((line) => /worktree mini-agents/.test(line)));
+  worktree = "mini-agents/4-auth-review";
+  dashboard.handleInput("\x1b[B");
+  const lines = dashboard.render(130);
+  assert.ok(lines.some((line) => / │ worktree mini-agents\/4-auth-review$/.test(line)));
+  assert.match(lines.at(-1), /a apply · d discard/);
+  dashboard.handleInput("d");
+  assert.deepEqual(actions, [{ kind: "discard", id: 4 }]);
+  } finally { dashboard.dispose(); }
+});
+
 test("result and question cards collapse long answers and keep the text the model reads", async () => {
   const body = Array.from({ length: 20 }, (_, i) => `Paragraph ${i}.`).join("\n\n");
   const collapsed = extension.messageCard(`✓ #4 auth-review · 1m40s\n\n${body}`, "success", false, "ctrl+o to expand", 1, plain).render(80);
@@ -1653,4 +1678,137 @@ test("old finished run folders are pruned; live, interrupted, worktree and recen
   assert.equal(extension.readKeepDays(settings), 7);
   writeFileSync(settings, JSON.stringify({ keepRunsDays: -1 }));
   assert.equal(extension.readKeepDays(settings), 30);
+});
+
+/** Makes `directory` a Git repository with shared.txt and carried.txt committed. */
+function gitRepo(directory) {
+  const git = (...args) => execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@localhost", ...args], { cwd: directory, encoding: "utf8" });
+  git("init", "-q");
+  writeFileSync(join(directory, "shared.txt"), "base\n");
+  writeFileSync(join(directory, "carried.txt"), "committed\n");
+  git("add", ".");
+  git("commit", "-qm", "initial");
+  return git;
+}
+
+test("worktree arguments point parent tools at the worktree", () => {
+  const worktree = { path: "/runs/1/worktree", checkout: "/repo" };
+  const cwd = "/runs/1/worktree/pkg";
+  const args = (tool, input) => extension.worktreeArgs(tool, input, worktree, cwd);
+  assert.deepEqual(args("read", { path: "src/a.ts", offset: 2 }), { path: "/runs/1/worktree/pkg/src/a.ts", offset: 2 });
+  assert.deepEqual(args("edit", { path: "@../b.ts" }), { path: "/runs/1/worktree/b.ts" });
+  assert.deepEqual(args("write", { path: "/repo/pkg/c.ts", content: "x" }), { path: "/runs/1/worktree/pkg/c.ts", content: "x" });
+  assert.deepEqual(args("write", { path: "/repo" }), { path: "/runs/1/worktree" });
+  assert.deepEqual(args("read", { path: "/repository/d.ts" }), { path: "/repository/d.ts" }, "a sibling of the checkout is outside it");
+  assert.deepEqual(args("read", { path: "/etc/hosts" }), { path: "/etc/hosts" });
+  assert.deepEqual(args("read", { path: "~/notes.md" }), { path: "~/notes.md" });
+  assert.deepEqual(args("grep", { pattern: "x" }), { pattern: "x", path: cwd }, "a search with no path searches the worktree");
+  assert.deepEqual(args("bash", { command: "npm test", timeout: 5 }), { command: "cd '/runs/1/worktree/pkg' && npm test", timeout: 5 });
+  assert.equal(extension.worktreeArgs("bash", { command: "ls" }, worktree, "/tmp/it's here").command, `cd '/tmp/it'\\''s here' && ls`);
+  const custom = { path: "relative", query: "q" };
+  assert.equal(args("fixture_mcp", custom), custom, "other tools pass through unchanged");
+});
+
+test("worktree isolation is refused for read-only agents and outside a Git repository", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  try {
+    await assert.rejects(manage(h, { action: "start", name: "reader", purpose: "Read", isolation: "worktree" }), /for writable agents/);
+    await assert.rejects(manage(h, { action: "start", agents: [{ name: "reader", purpose: "Read", isolation: "worktree" }] }), /for writable agents/);
+    await command(h, "--worktree builder: Write a file");
+    assert.match(h.notifications.at(-1).message, /needs a Git repository, and .* is not inside one/);
+    assert.deepEqual(extension.parseStartCommand("--worktree fix: it"), { name: "fix", purpose: "it", pr: false, readOnly: false, isolation: "worktree" });
+    assert.equal(service.requests.length, 0);
+    assert.equal(h.startupMessages.length, 0);
+  } finally { await h.close(); }
+});
+
+test("worktree writers run at once on their own branches, then apply, conflict and discard", async () => {
+  const service = await modelServer("success", { writes: true });
+  const h = commandHarness(service);
+  try {
+    savedSession(h);
+    const git = gitRepo(h.context.cwd);
+    // Uncommitted tracked changes are carried into each worktree; untracked files are not.
+    writeFileSync(join(h.context.cwd, "carried.txt"), "uncommitted\n");
+    writeFileSync(join(h.context.cwd, "untracked.txt"), "local only\n");
+    await command(h, "--worktree alpha: GATE-pair WRITE-alpha");
+    await command(h, "--worktree beta: GATE-pair WRITE-beta");
+    await waitFor(() => service.requests.length === 2);
+    assert.deepEqual((await manage(h, { action: "list" })).map((run) => run.state), ["running", "running"], "both writers are live at once");
+    // Worktree writers leave the single shared-checkout writer slot free.
+    const parentContext = h.parent.extensionRunner.createToolContext("shared", undefined);
+    await assert.rejects(manage(h, { action: "start", agents: [{ name: "a", purpose: "Edit", readOnly: false }, { name: "b", purpose: "Edit", readOnly: false }] }, parentContext), /Only one writable agent without isolation/);
+    const shared = await manage(h, { action: "start", name: "shared", purpose: "GATE-pair inspect", readOnly: false }, parentContext);
+    await assert.rejects(manage(h, { action: "start", name: "another", purpose: "Edit", readOnly: false }, parentContext), /already active/);
+    service.open("pair");
+    await waitFor(() => h.reports.length === 3);
+    assert.equal((await manage(h, { action: "status", id: shared.id })).worktree, undefined);
+    assert.ok(h.parentCalls.includes("write"), "edits go through the parent's checked tools");
+    const [alpha, beta] = [await manage(h, { action: "status", id: 1 }), await manage(h, { action: "status", id: 2 })];
+    assert.deepEqual([alpha.state, beta.state], ["done", "done"]);
+    assert.equal(alpha.worktree.branch, "mini-agents/1-alpha");
+    assert.equal(beta.worktree.branch, "mini-agents/2-beta");
+    assert.equal(readFileSync(join(alpha.worktree.path, "carried.txt"), "utf8"), "uncommitted\n");
+    assert.equal(existsSync(join(alpha.worktree.path, "untracked.txt")), false);
+    assert.equal(git("show", "mini-agents/1-alpha:shared.txt"), "alpha\n");
+    assert.equal(git("show", "mini-agents/2-beta:shared.txt"), "beta\n");
+    assert.equal(git("log", "-1", "--format=%s", "mini-agents/1-alpha").trim(), "mini-agent #1: alpha");
+    assert.equal(readFileSync(join(h.context.cwd, "shared.txt"), "utf8"), "base\n", "the launch checkout is untouched");
+    assert.deepEqual(git("diff", "--name-only", `${alpha.worktree.base}..mini-agents/1-alpha`).trim().split("\n"), ["shared.txt"], "carried changes are in the base, not the agent's work");
+    const prompt = JSON.stringify(service.requests.find((request) => JSON.stringify(request).includes("named alpha")));
+    assert.match(prompt, /isolated Git worktree/);
+    assert.match(prompt, /Your worktree: .* on branch mini-agents\/\d-\w+/);
+    assert.match(prompt, /untracked files were not copied/);
+    assert.match(prompt, new RegExp(`Launch directory: ${alpha.worktree.path}`));
+    const report = readFileSync(alpha.reportPath, "utf8");
+    assert.match(report, /branch `mini-agents\/1-alpha` · worktree `.*` · committed \w+ · untracked files were not carried/);
+    assert.match(report, /1 file changed/);
+    assert.match(h.reports.find((item) => item.details.id === 1).content, /Worktree: branch `mini-agents\/\d-\w+` · worktree .* 1 file changed/);
+    const saved = JSON.parse(readFileSync(join(dirname(alpha.reportPath), "run.json"), "utf8"));
+    assert.deepEqual(saved.worktree, alpha.worktree);
+    // Apply and discard wait for the run to settle.
+    await manage(h, { action: "message", id: 1, message: "GATE-follow WRITE-gamma" });
+    await assert.rejects(manage(h, { action: "apply", id: 1 }), /still running/);
+    await assert.rejects(manage(h, { action: "discard", id: 1 }), /still running/);
+    service.open("follow");
+    await waitFor(() => h.reports.length === 4);
+    assert.equal(git("show", "mini-agents/1-alpha:shared.txt"), "gamma\n", "a follow-up continues in the same worktree");
+
+    const applied = await manage(h, { action: "apply", id: 1 });
+    assert.deepEqual(applied.applied, { files: ["shared.txt"], conflicts: [] });
+    assert.equal(readFileSync(join(h.context.cwd, "shared.txt"), "utf8"), "gamma\n");
+    assert.equal(readFileSync(join(h.context.cwd, "carried.txt"), "utf8"), "uncommitted\n", "the user's own changes stay");
+    assert.equal(git("log", "--format=%s").trim(), "initial", "apply never commits");
+    await command(h, "apply 2");
+    assert.match(h.notifications.at(-1).message, /Applied #2 beta .*shared\.txt\nConflicts to resolve: shared\.txt/);
+    assert.match(readFileSync(join(h.context.cwd, "shared.txt"), "utf8"), /<<<<<<<[\s\S]*gamma[\s\S]*beta/);
+
+    await manage(h, { action: "discard", id: 1 });
+    assert.equal(existsSync(alpha.worktree.path), false);
+    assert.equal(git("branch", "--list", "mini-agents/1-alpha"), "");
+    await assert.rejects(manage(h, { action: "apply", id: 1 }), /worktree was discarded/);
+    await assert.rejects(manage(h, { action: "message", id: 1, message: "more" }), /worktree is gone/);
+    await command(h, "discard 2");
+    assert.equal(existsSync(beta.worktree.path), false);
+    assert.equal(git("branch", "--list", "mini-agents/*"), "");
+  } finally { await h.close(); }
+});
+
+test("a saved worktree writer is restored with its worktree fields", async () => {
+  const service = await modelServer();
+  const h = commandHarness(service);
+  let second;
+  try {
+    h.context.sessionManager = core.SessionManager.create(h.context.cwd, fixture());
+    const worktree = { path: join(h.context.cwd, "wt"), branch: "mini-agents/1-saved", base: "abc123", checkout: h.context.cwd };
+    mkdirSync(worktree.path);
+    writeRecord(h, 1, { options: { readOnly: false, isolation: "worktree" }, worktree });
+    second = reloadExtension(h);
+    const status = await second.call({ action: "status", id: 1 });
+    assert.deepEqual(status.worktree, worktree);
+    assert.equal(status.options.isolation, "worktree");
+    await assert.rejects(second.call({ action: "apply", id: 2 }), /Unknown/);
+    await assert.rejects(second.call({ action: "discard", id: 1 }), /git worktree remove failed|not a git repository/i);
+  } finally { await second?.close(); await h.close(); }
 });

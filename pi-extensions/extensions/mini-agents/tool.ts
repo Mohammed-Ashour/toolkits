@@ -1,4 +1,4 @@
-/** The model-only `mini_agents` tool: start, wait, list, status, message and stop. */
+/** The model-only `mini_agents` tool: start, wait, list, status, message, stop, apply and discard. */
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -11,12 +11,13 @@ export function registerAgentTool(pi: ExtensionAPI, m: Manager): void {
   const contextFields = {
     context: Type.Optional(StringEnum(["none", "project", "conversation"] as const, { description: "start: what it starts with besides the task: none, project (default; AGENTS.md and named skills) or conversation (plus your recent conversation)" })),
     skills: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { description: "start: skill names the agent may use, or [\"*\"] for all. Default none." })),
+    isolation: Type.Optional(StringEnum(["shared", "worktree"] as const, { description: "start, writers only: shared (default) edits your checkout; worktree works in its own Git worktree and branch, so several can run at once" })),
   };
   pi.registerTool({
     name: START_TOOL, label: "Mini-agents", exposure: "model-only",
-    description: `Background mini-agents for side research, reviews and broad searches, which keeps your own context small. With context none an agent starts with nothing from this session, for an independent view. To run several at once, start them in one call with agents:[{name,purpose}, ...] (max 6), then call wait with their ids instead of polling status. wait returns each agent's state, confidence and a short answer once all are finished (with until:"any", as soon as one is, so you can act on early results and wait again for the rest), one asks a question (once per question), or timeoutSeconds (default 300, max 1800) passes; the full reports are in the paths it returns. An unknown ID is reported as state unknown. A wait with no running agents of yours returns outcome none. start also accepts a single name and purpose, with optional readOnly (default true), web, pr, tools, model, thinking, context and skills. A failed model is retried once on another provider when the error says the model or provider cannot serve it. list, status, message and stop manage agents; runs are saved, so after a restart list shows them and a message resumes an interrupted one. A pending question needs a message reply with its agent ID. At most one writable agent runs at a time. Only use token when supplied by /mini-agents for manual startup.`,
+    description: `Background mini-agents for side research, reviews and broad searches, which keeps your own context small. With context none an agent starts with nothing from this session, for an independent view. To run several at once, start them in one call with agents:[{name,purpose}, ...] (max 6), then call wait with their ids instead of polling status. wait returns each agent's state, confidence and a short answer once all are finished (with until:"any", as soon as one is, so you can act on early results and wait again for the rest), one asks a question (once per question), or timeoutSeconds (default 300, max 1800) passes; the full reports are in the paths it returns. An unknown ID is reported as state unknown. A wait with no running agents of yours returns outcome none. start also accepts a single name and purpose, with optional readOnly (default true), web, pr, tools, model, thinking, context and skills. A failed model is retried once on another provider when the error says the model or provider cannot serve it. list, status, message and stop manage agents; runs are saved, so after a restart list shows them and a message resumes an interrupted one. A pending question needs a message reply with its agent ID. At most one writable agent edits your checkout at a time; writers started with isolation "worktree" each get their own Git worktree and branch and can run in parallel. When one finishes, its work is committed to its branch: apply merges it into your checkout uncommitted (with --3way, reporting conflicts), discard removes the worktree and branch. A message to a finished one continues in the same worktree. Only use token when supplied by /mini-agents for manual startup.`,
     parameters: Type.Object({
-      action: StringEnum(["start", "wait", "list", "status", "message", "stop"] as const),
+      action: StringEnum(["start", "wait", "list", "status", "message", "stop", "apply", "discard"] as const),
       id: Type.Optional(Type.Integer({ minimum: 1 })),
       ids: Type.Optional(Type.Array(Type.Integer({ minimum: 1 }), { maxItems: MAX_BATCH, description: "wait: agent IDs. Default: agents this model started that are still running." })),
       timeoutSeconds: Type.Optional(Type.Integer({ minimum: 1, maximum: WAIT_MAX_SECONDS, description: "wait: give up after this many seconds" })),
@@ -51,7 +52,9 @@ export function registerAgentTool(pi: ExtensionAPI, m: Manager): void {
           if (params.agents.length > MAX_BATCH) throw new Error(`Start at most ${MAX_BATCH} agents per call.`);
           // Validate every entry before launching any, so one bad entry starts nothing.
           const plans = params.agents.map((agent) => m.prepare(agent, ctx, ctx));
-          if (plans.filter((plan) => plan.options.readOnly === false).length > 1) throw new Error("Only one writable agent can start per call.");
+          if (plans.filter((plan) => plan.options.readOnly === false && plan.options.isolation !== "worktree").length > 1) {
+            throw new Error("Only one writable agent without isolation \"worktree\" can start per call.");
+          }
           // Every directory exists before the first launch, so a failure here starts nothing.
           const directories = plans.map(() => m.makeRunDirectory());
           result = plans.map((plan, index) => m.summary(m.launchRun(plan, true, directories[index])));
@@ -71,6 +74,8 @@ export function registerAgentTool(pi: ExtensionAPI, m: Manager): void {
           result = { outcome, agents: ids.map((id) => { const run = m.runs.get(id); return run ? m.briefView(run) : { id, state: "unknown" }; }) };
         }
       } else if (params.action === "list") result = [...m.runs.values()].map(m.summary);
+      else if (params.action === "apply") { const run = m.find(params.id); result = { ...m.summary(run), applied: await m.apply(run) }; }
+      else if (params.action === "discard") { const run = m.find(params.id); await m.discard(run); result = { ...m.summary(run), discarded: true }; }
       else {
         const run = m.find(params.id);
         if (params.action === "stop") m.stop(run);

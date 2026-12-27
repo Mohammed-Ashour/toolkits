@@ -80,8 +80,10 @@ export function agentView(run: Run, now: number): AgentView {
 }
 
 
-export interface StartOptions extends AgentOptions {
+export interface StartOptions extends Omit<AgentOptions, "isolation"> {
   name: string; purpose: string; model?: string; thinking?: unknown;
+  /** `shared` (default) or `worktree`, for writers. */
+  isolation?: unknown;
   /** `none`, `project` or `conversation`. */
   context?: unknown;
   /** Skill names the child is told about; `*` for all. */
@@ -113,6 +115,10 @@ export interface Manager {
   message(run: Run, text: string, ctx?: ExtensionContext): void;
   ensureMessageable(run: Run): void;
   ensureWriterAvailable(except?: Run): void;
+  /** Applies a settled worktree run's branch to the launch checkout, uncommitted. */
+  apply(run: Run): Promise<{ files: string[]; conflicts: string[] }>;
+  /** Removes a settled run's worktree and deletes its branch. */
+  discard(run: Run): Promise<void>;
   summary(run: Run): Record<string, unknown>;
   briefView(run: Run): Record<string, unknown>;
   answerOf(run: Run): string | undefined;

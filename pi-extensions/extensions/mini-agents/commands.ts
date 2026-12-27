@@ -11,11 +11,12 @@ import { createDashboard, createPeekView, type DashboardAction } from "./ui.ts";
 /** What `/mini-agents [flags] <name>: <purpose>` asks for. */
 export interface StartCommand {
   name: string; purpose: string; readOnly?: false; web?: true; pr: boolean;
-  context?: string; skills?: string[];
+  context?: string; skills?: string[]; isolation?: "worktree";
 }
 /**
  * Parses a start command. `--context` and `--skills` take the next word, or a double-quoted
- * phrase; `--write`, `--web` and `--pr` stand alone. Everything else is `name: purpose`.
+ * phrase; `--write`, `--worktree` (which implies `--write`), `--web` and `--pr` stand alone.
+ * Everything else is `name: purpose`.
  */
 export function parseStartCommand(args: string): StartCommand {
   const words = [...args.trim().matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2]!);
@@ -28,7 +29,7 @@ export function parseStartCommand(args: string): StartCommand {
       const value = words[++index];
       if (!value) throw new Error(`${word} needs a value.`);
       valued[word] = value;
-    } else if (["--write", "--web", "--pr"].includes(word)) flags.add(word);
+    } else if (["--write", "--worktree", "--web", "--pr"].includes(word)) flags.add(word);
     else rest.push(word);
   }
   const request = rest.join(" ");
@@ -36,12 +37,20 @@ export function parseStartCommand(args: string): StartCommand {
   if (separator < 1) throw new Error("Use <name>: <purpose>, for example tests: check parser coverage.");
   return {
     name: request.slice(0, separator).trim(), purpose: request.slice(separator + 1).trim(), pr: flags.has("--pr"),
-    ...(flags.has("--write") ? { readOnly: false as const } : {}), ...(flags.has("--web") ? { web: true as const } : {}),
+    ...(flags.has("--write") || flags.has("--worktree") ? { readOnly: false as const } : {}),
+    ...(flags.has("--worktree") ? { isolation: "worktree" as const } : {}), ...(flags.has("--web") ? { web: true as const } : {}),
     ...(valued["--context"] ? { context: valued["--context"] } : {}),
     ...(valued["--skills"] ? { skills: valued["--skills"].split(",").map((name) => name.trim()).filter(Boolean) } : {}),
   };
 }
 
+
+/** What an apply did, for a notice. */
+function appliedText(run: Run, applied: { files: string[]; conflicts: string[] }): string {
+  if (!applied.files.length) return `#${run.id} ${run.job.name}: its branch has no changes to apply.`;
+  const conflicts = applied.conflicts.length ? `\nConflicts to resolve: ${applied.conflicts.join(", ")}` : "";
+  return `Applied #${run.id} ${run.job.name} to your checkout, uncommitted: ${applied.files.join(", ")}${conflicts}`;
+}
 
 export function registerCommands(pi: ExtensionAPI, m: Manager, configCommand: (ctx: ExtensionCommandContext, tail: string) => Promise<void>): void {
   async function choose(ctx: ExtensionCommandContext, id?: string, waiting = false): Promise<Run | undefined> {
@@ -70,6 +79,8 @@ export function registerCommands(pi: ExtensionAPI, m: Manager, configCommand: (c
         current = action.id;
         const run = m.find(action.id);
         if (action.kind === "stop") m.stop(run);
+        else if (action.kind === "apply") await apply(ctx, run);
+        else if (action.kind === "discard") await discard(ctx, run);
         else if (action.kind === "log") {
           await ctx.ui.custom<void>((tui, theme, _keys, done) => createPeekView(() => `#${run.id} ${run.job.name} · ${run.job.activity}`, run.job, tui, theme, done), overlayOptions);
         } else {
@@ -82,9 +93,19 @@ export function registerCommands(pi: ExtensionAPI, m: Manager, configCommand: (c
     }
   }
 
+  async function apply(ctx: ExtensionContext, run: Run): Promise<void> {
+    const applied = await m.apply(run);
+    ctx.ui.notify(appliedText(run, applied), applied.conflicts.length ? "warning" : "info");
+  }
+  async function discard(ctx: ExtensionContext, run: Run): Promise<void> {
+    if (!await ctx.ui.confirm(`Discard #${run.id} ${run.job.name}?`, "Removes its worktree and deletes its branch, with any work not applied.")) return;
+    await m.discard(run);
+    ctx.ui.notify(`Discarded the worktree and branch of #${run.id} ${run.job.name}.`, "info");
+  }
+
   const help = [
-    "/mini-agents                 dashboard of all agents (also Ctrl+\\): ↑↓ select · Enter log · m message · r reply · s stop · x stop active",
-    "/mini-agents [--context none|project|conversation] [--skills a,b] [--write] [--web] [--pr] <name>: <purpose>",
+    "/mini-agents                 dashboard of all agents (also Ctrl+\\): ↑↓ select · Enter log · m message · r reply · s stop · a apply · d discard · x stop active",
+    "/mini-agents [--context none|project|conversation] [--skills a,b] [--write|--worktree] [--web] [--pr] <name>: <purpose>",
     "/mini-agents list | help",
     "/mini-agents config          settings panel: model, routing, budget, free models, thinking, blocked models (each change saved at once)",
     "/mini-agents config model <provider/id|auto> | routing on|off | budget <frugal|balanced|max> | free on|off",
@@ -92,8 +113,10 @@ export function registerCommands(pi: ExtensionAPI, m: Manager, configCommand: (c
     "/mini-agents peek [id] | peek log [id] | peek close",
     "/mini-agents message <id> <text> | reply <id> <answer>",
     "/mini-agents stop [id|all]",
+    "/mini-agents apply <id> | discard <id>   bring a worktree agent's branch into your checkout (uncommitted), or delete it",
     "Outside the terminal UI, bare config prints the settings and the tier preview.",
-    "Read-only by default. --write uses the parent's checked tools in the shared checkout.",
+    "Read-only by default. --write uses the parent's checked tools in the shared checkout, one writer at a time.",
+    "--worktree does the same in a new Git worktree and branch, so several can run at once.",
     "Messages queue after current work, answer pending questions, or resume a completed or interrupted conversation.",
   ];
 
@@ -109,7 +132,7 @@ export function registerCommands(pi: ExtensionAPI, m: Manager, configCommand: (c
   });
 
   pi.registerCommand("mini-agents", {
-    description: "Named background agents: dashboard (no args), start, list, peek, message, reply, stop, config, help",
+    description: "Named background agents: dashboard (no args), start, list, peek, message, reply, stop, apply, discard, config, help",
     getArgumentCompletions(prefix) {
       // `config ...` completes its own words: the typed prefix is replaced by the full choice.
       const words = prefix.split(/\s+/);
@@ -120,7 +143,7 @@ export function registerCommands(pi: ExtensionAPI, m: Manager, configCommand: (c
         return items.length ? items : null;
       }
       if (/\s/.test(prefix)) return null;
-      const items = ["list", "config", "peek", "message", "reply", "stop", "help", "--context", "--skills", "--write", "--web", "--pr"]
+      const items = ["list", "config", "peek", "message", "reply", "stop", "apply", "discard", "help", "--context", "--skills", "--write", "--worktree", "--web", "--pr"]
         .filter((value) => value.startsWith(prefix)).map((value) => ({ value, label: value }));
       return items.length ? items : null;
     },
@@ -140,6 +163,11 @@ export function registerCommands(pi: ExtensionAPI, m: Manager, configCommand: (c
         if (command === "help") { ctx.ui.notify(help.join("\n"), "info"); return; }
         if (command === "list") { ctx.ui.notify([...m.runs.values()].map((run) => `#${run.id} ${run.job.name} · ${run.job.state} · ${run.task}${run.job.question ? ` · Question: ${run.job.question.text}` : ""}`).join("\n") || "No mini-agents yet.", "info"); return; }
         if (command === "peek" && rest[0] === "close") { m.setPeek(undefined); return; }
+        if (command === "apply" || command === "discard") {
+          const run = await choose(ctx, rest[0]);
+          if (run) await (command === "apply" ? apply : discard)(ctx, run);
+          return;
+        }
         if (["peek", "stop", "message", "reply"].includes(command)) {
           if (command === "stop" && rest[0] === "all") { for (const run of m.runs.values()) m.stop(run); return; }
           const fullLog = command === "peek" && rest[0] === "log";
@@ -158,9 +186,12 @@ export function registerCommands(pi: ExtensionAPI, m: Manager, configCommand: (c
         }
         const params = parseStartCommand(args);
         if (params.readOnly !== false) { await m.start(params, ctx); return; }
-        m.ensureWriterAvailable();
+        const isolated = params.isolation === "worktree";
+        if (!isolated) m.ensureWriterAvailable();
         if (!pi.getActiveTools().includes(START_TOOL)) throw new Error(`Enable ${START_TOOL} before starting a writable agent.`);
-        if (!await ctx.ui.confirm("Start writable mini-agent?", "It uses this session's checked tools in your current checkout. Avoid editing the same files.")) return;
+        if (!await ctx.ui.confirm("Start writable mini-agent?", isolated
+          ? "It uses this session's checked tools in a new Git worktree and branch. Apply or discard its work when it finishes."
+          : "It uses this session's checked tools in your current checkout. Avoid editing the same files.")) return;
         await m.start(params, ctx, undefined, true);
       } catch (error) { ctx.ui.notify(error instanceof Error ? error.message : String(error), "error"); }
     },

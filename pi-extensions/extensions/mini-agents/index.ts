@@ -30,6 +30,7 @@ import { messageCard, type AgentDetail } from "./ui.ts";
 import { agentView, RETRY_RESERVE_MS, START_LIMIT_MS, UI_INTERVAL_MS, type Manager, type Prepared, type Run, type StartOptions } from "./run.ts";
 import { registerAgentTool } from "./tool.ts";
 import { registerCommands } from "./commands.ts";
+import { applyWorktree, checkoutRoot, commitWorktree, createWorktree, discardWorktree, worktreeCwd, type Worktree } from "./worktree.ts";
 
 export * from "./child.ts";
 export { parseStartCommand, type StartCommand } from "./commands.ts";
@@ -38,6 +39,7 @@ export * from "./settings.ts";
 export * from "./store.ts";
 export * from "./text.ts";
 export * from "./ui.ts";
+export * from "./worktree.ts";
 
 export default function miniAgents(pi: ExtensionAPI): void {
   const runs = new Map<number, Run>();
@@ -75,7 +77,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
       saveRecord(run.directory, {
         id: run.id, parentSession, name: run.job.name, purpose: run.task, cwd: run.cwd, model: run.modelId, tier: run.tier,
         thinking: run.thinking, pinnedThinking: run.pinnedThinking, context: run.contextLevel,
-        skills: run.skillNames, options: run.options, prSnapshot: run.resources.prSnapshot, state: run.job.state,
+        skills: run.skillNames, options: run.options, prSnapshot: run.resources.prSnapshot, worktree: run.resources.worktree, state: run.job.state,
         activity: run.job.activity, output: run.job.output, started: run.started, ended: run.ended, tokens: run.job.tokens,
         cost: run.job.cost, confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom,
         reportPath: run.reportPath, sessionFile: run.resources.sessionFile, stats: run.stats,
@@ -106,7 +108,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     activity: run.job.activity, model: run.modelId, tier: run.tier, thinking: run.thinking, options: run.options, cwd: run.cwd,
     tokens: run.job.tokens, cost: Math.round(run.job.cost * 1e4) / 1e4, stats: statsLine(run.stats),
     confidence: run.job.confidence, escalatedFrom: run.escalatedFrom, fallbackFrom: run.fallbackFrom, note: noteOf(run),
-    question: run.job.question?.text, reportPath: run.reportPath,
+    question: run.job.question?.text, reportPath: run.reportPath, worktree: run.resources.worktree,
   });
   /** Why a run kept its first answer: a retry that failed. */
   const noteOf = (run: Run): string | undefined => run.retryFailure;
@@ -207,10 +209,11 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const recent = active(run) ? jobLog(run.job).slice(-6).map(progressText)
       : run.job.state === "done" ? boundedSummary(run.job.output, run.reportPath, 600).split("\n").filter((line) => line.trim())
       : [run.job.activity];
-    return { purpose: run.task, context: run.contextLevel, skills: run.skillNames, stats: statsLine(run.stats), recent };
+    return { purpose: run.task, context: run.contextLevel, skills: run.skillNames, stats: statsLine(run.stats), recent, worktree: run.resources.worktree?.branch };
   }
+  /** Only shared-checkout writers hold the single writer slot; worktree writers run side by side. */
   function ensureWriterAvailable(except?: Run): void {
-    if ([...runs.values()].some((run) => run !== except && run.options.readOnly === false && active(run))) {
+    if ([...runs.values()].some((run) => run !== except && run.options.readOnly === false && run.options.isolation !== "worktree" && active(run))) {
       throw new Error("A writable mini-agent is already active. Wait or stop it before starting another writer.");
     }
   }
@@ -367,6 +370,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     } finally {
       clearTimeout(timer);
     }
+    const worktree = run.resources.worktree && await commitRun(run, run.resources.worktree);
     // Write the report before releasing waiters so a storage failure still marks the run failed.
     run.ended ??= Date.now();
     const reportPath = join(run.directory, "results.md");
@@ -378,7 +382,8 @@ export default function miniAgents(pi: ExtensionAPI): void {
       ...(run.escalatedFrom ? [`escalated from ${run.escalatedFrom}`] : []),
       ...(run.fallbackFrom ? [`fell back from ${run.fallbackFrom}`] : []),
       ...(note ? [note] : []),
-    ]);
+      ...(worktree ? [`${worktree.line} · untracked files were not carried`] : []),
+    ]) + (worktree?.stat ? `\n\n\`\`\`text\n${worktree.stat}\n\`\`\`` : "");
     writeFileSync(join(run.directory, "agent.log"), `${jobLog(run.job).join("\n")}\n`, { mode: 0o600 });
     writeFileSync(reportPath, report, { mode: 0o600 });
     run.reportPath = reportPath;
@@ -386,7 +391,8 @@ export default function miniAgents(pi: ExtensionAPI): void {
     awaited = run.awaiters > 0;
     markSettled(run);
     if (shuttingDown) return;
-    const header = completionLine(agentView(run, run.ended));
+    const header = completionLine(agentView(run, run.ended))
+      + (worktree ? `\n\nWorktree: ${worktree.line}${worktree.stat ? ` · ${worktree.stat.split("\n").at(-1)!.trim()}` : ""}` : "");
     // A pending wait already returns the answer, so the chat gets only the header and report path.
     // Notices sent with triggerTurn:false still enter the model context, so repeating it wastes tokens.
     const content = awaited ? `${header}\n\nReport: ${reportPath}` : (() => {
@@ -400,6 +406,16 @@ export default function miniAgents(pi: ExtensionAPI): void {
     // The result is already in the chat; only a run that didn't finish also gets a toast.
     if (run.job.state !== "done") uiContext?.ui.notify(`Mini-agent #${run.id} ${run.job.name}: ${run.job.state}. Details are in the conversation.`, "warning");
     refresh();
+  }
+  /** Commits a settled worktree run to its branch. A Git failure is reported in the result, never thrown. */
+  async function commitRun(run: Run, worktree: Worktree): Promise<{ line: string; stat: string }> {
+    const where = `branch \`${worktree.branch}\` · worktree \`${worktree.path}\``;
+    try {
+      const { commit, stat } = await commitWorktree(worktree, `mini-agent #${run.id}: ${run.job.name}`);
+      return { line: `${where} · ${commit ? `committed ${commit}` : "no changes"}`, stat };
+    } catch (error) {
+      return { line: `${where} · commit failed: ${progressText(String(error))}`, stat: "" };
+    }
   }
   function launch(run: Run, prompt: string): void {
     run.job.state = "starting";
@@ -459,10 +475,16 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const purpose = params.purpose.trim();
     if (!name || !purpose) throw new Error("An agent needs a name and purpose.");
     const readOnly = params.readOnly ?? true;
+    const isolation = params.isolation ?? "shared";
+    if (isolation !== "shared" && isolation !== "worktree") throw new Error('isolation must be "shared" or "worktree".');
+    if (isolation === "worktree") {
+      if (readOnly) throw new Error('isolation "worktree" is for writable agents. Add readOnly: false.');
+      checkoutRoot(ctx.cwd);
+    }
     const context = parseContext(params.context);
     const chosenSkills = selectSkills(skills, params.skills);
     if (!readOnly) {
-      ensureWriterAvailable();
+      if (isolation === "shared") ensureWriterAvailable();
       if (!parent && !manual) throw new Error("Writable execution needs a checked parent tool context.");
       // Writers follow the project's rules, so they always start with at least the project context.
       if (context === "none") throw new Error("A writable agent needs context project or conversation.");
@@ -501,7 +523,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
     const cappedThinking = tierThinking && THINKING_LEVELS.indexOf(tierThinking) < THINKING_LEVELS.indexOf(parentThinking) ? tierThinking : parentThinking;
     return {
       name, purpose, cwd: ctx.cwd, model, tier: routed?.tier, thinking: pinnedThinking || routed?.thinking || cappedThinking, pinnedThinking,
-      options: { readOnly, web: !!params.web, pr: !!params.pr, tools: params.tools },
+      options: { readOnly, web: !!params.web, pr: !!params.pr, tools: params.tools, ...(isolation === "worktree" ? { isolation } : {}) },
       context, conversation, skills: chosenSkills, parent, manual, ctx,
     };
   }
@@ -547,7 +569,13 @@ export default function miniAgents(pi: ExtensionAPI): void {
     bindUI(ctx);
     persist(run);
     run.done = (async () => {
-      const workspace = workspaceContext(cwd);
+      if (plan.options.isolation === "worktree") {
+        run.job.activity = "Creating worktree";
+        refresh();
+        run.resources.worktree = await createWorktree(cwd, directory, run.id, name);
+        persist(run);
+      }
+      const workspace = workspaceContext(run.resources.worktree ? worktreeCwd(run.resources.worktree, cwd) : cwd);
       if (manual) {
         run.job.activity = "Waiting for main-session startup tool";
         refresh();
@@ -607,7 +635,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
         };
         // Skills are resolved when the run resumes, once the session's skills are known.
         run.resources = resourcesFor(run, { context: record.context, thinkingLevel: record.thinking, sessionFile: record.sessionFile,
-          prSnapshot: record.prSnapshot && existsSync(record.prSnapshot.diffPath) ? record.prSnapshot : undefined });
+          prSnapshot: record.prSnapshot && existsSync(record.prSnapshot.diffPath) ? record.prSnapshot : undefined, worktree: record.worktree });
         runs.set(run.id, run);
         // A run that was live when the session closed is saved as interrupted from now on.
         if (record.state === "interrupted") persist(run);
@@ -656,7 +684,22 @@ export default function miniAgents(pi: ExtensionAPI): void {
     if (run.job.state === "interrupted") {
       if (run.options.pr && !run.resources.prSnapshot) throw new Error("This agent's saved PR snapshot is gone, so it can't resume on the same revision. Start a fresh review.");
     } else if (run.controller.signal.aborted || ["failed", "cancelled"].includes(run.job.state)) throw new Error("This agent is closed. Start a new agent.");
-    if (!active(run) && run.options.readOnly === false) ensureWriterAvailable(run);
+    if (active(run) || run.options.readOnly !== false) return;
+    if (run.options.isolation !== "worktree") ensureWriterAvailable(run);
+    else if (!run.resources.worktree || !existsSync(run.resources.worktree.path)) throw new Error("This agent's worktree is gone. Start a new agent.");
+  }
+  /** The worktree of a settled run, for apply and discard. */
+  function settledWorktree(run: Run): Worktree {
+    if (!run.settled || active(run)) throw new Error(`Mini-agent #${run.id} is still running. Wait for it or stop it first.`);
+    const worktree = run.resources.worktree;
+    if (worktree) return worktree;
+    throw new Error(run.options.isolation === "worktree" ? `Mini-agent #${run.id}'s worktree was discarded.` : `Mini-agent #${run.id} has no worktree. Only writers started with isolation "worktree" have one.`);
+  }
+  async function discard(run: Run): Promise<void> {
+    await discardWorktree(settledWorktree(run));
+    run.resources.worktree = undefined;
+    persist(run);
+    refresh();
   }
   function message(run: Run, text: string, ctx?: ExtensionContext): void {
     if (!text.trim()) throw new Error("A message cannot be blank.");
@@ -779,7 +822,7 @@ export default function miniAgents(pi: ExtensionAPI): void {
 
   const manager: Manager = {
     runs, pendingStarts, isClosed: () => shuttingDown, bindUI, active, prepare, makeRunDirectory, launchRun, start, find, stop, message,
-    ensureMessageable, ensureWriterAvailable, summary, briefView, answerOf, waitRuns, dashboardRows, dashboardDetail,
+    ensureMessageable, ensureWriterAvailable, apply: (run) => applyWorktree(settledWorktree(run)), discard, summary, briefView, answerOf, waitRuns, dashboardRows, dashboardDetail,
     setSkills: (list) => { skills = list; },
     setPeek: (run) => { peekTarget = run; refresh(); },
   };

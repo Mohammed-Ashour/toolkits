@@ -18,6 +18,8 @@ export interface AgentOptions {
   web?: boolean;
   pr?: boolean;
   tools?: string[];
+  /** For writers: `shared` (default) edits the launch checkout; `worktree` works in its own Git worktree and branch. */
+  isolation?: "shared" | "worktree";
 }
 
 export interface Job {
